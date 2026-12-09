@@ -63,6 +63,55 @@ function Find-SqlCmd {
     if ($hits) { return $hits.FullName }
     return $null
 }
+$SaPassword = 'Lab!Sql2026x'
+function Install-SqlExpress {
+    $svcName = 'MSSQL$SQLEXPRESS'
+    $svc = Get-Service $svcName -ErrorAction SilentlyContinue
+    if ($svc) {
+        if ($svc.Status -ne 'Running') { try { Start-Service $svcName -ErrorAction Stop } catch { Log "start SQLEXPRESS failed: $($_.Exception.Message)" } }
+        Log "SQLEXPRESS service: $((Get-Service $svcName -ErrorAction SilentlyContinue).Status)"
+        return ((Get-Service $svcName -ErrorAction SilentlyContinue).Status -eq 'Running')
+    }
+    Log 'no SQLEXPRESS instance - installing SQL Server 2022 Express from Microsoft download...'
+    $exe = 'C:\lab\SQLEXPR_x64_ENU.exe'
+    New-Item -ItemType Directory -Force -Path 'C:\lab' | Out-Null
+    if (-not (Test-Path $exe)) {
+        $urls = @(
+            'https://download.microsoft.com/download/5/1/4/5145fe04-4eb9-4667-9ca2-5a9fa3006772/SQLEXPR_x64_ENU.exe',
+            'https://download.microsoft.com/download/7/c/1/7c14e92e-bdcb-4f89-b7c5-48f0da24888f/SQLEXPR_x64_ENU.exe'
+        )
+        foreach ($u in $urls) {
+            try {
+                Log "downloading SQL Express installer: $u"
+                Invoke-WebRequest -Uri $u -OutFile $exe -TimeoutSec 1200 -UseBasicParsing
+                if ((Get-Item $exe).Length -gt 100MB) { Log "installer downloaded: $([Math]::Round((Get-Item $exe).Length/1MB,1)) MB"; break }
+                Log 'downloaded file too small - trying next URL'; Remove-Item $exe -Force -ErrorAction SilentlyContinue
+            } catch { Log "download failed ($u): $($_.Exception.Message)" }
+        }
+    }
+    if (-not (Test-Path $exe)) {
+        Log 'direct download failed - trying chocolatey package sql-server-express'
+        $choco = Get-Command choco -ErrorAction SilentlyContinue
+        if ($choco) {
+            & choco install sql-server-express -y --no-progress 2>&1 | ForEach-Object { Log "choco: $_" }
+        }
+    } else {
+        $args = "/Q /ACTION=Install /FEATURES=SQLENGINE /INSTANCENAME=SQLEXPRESS /SQLSVCACCOUNT=`"NT AUTHORITY\SYSTEM`" /SQLSYSADMINACCOUNTS=`"BUILTIN\Administrators`" /IACCEPTSQLSERVERLICENSETERMS /SECURITYMODE=SQL /SAPWD=$SaPassword /TCPENABLED=1 /NPENABLED=1 /SQLSVCSTARTUPTYPE=Automatic /HIDECONSOLE"
+        Log "running SQL Express setup (unattended, several minutes)..."
+        $p = Start-Process -FilePath $exe -ArgumentList $args -Wait -PassThru -NoNewWindow
+        Log "SQL Express setup exit code: $($p.ExitCode) (0 or 3010 = ok)"
+    }
+    for ($i = 1; $i -le 30; $i++) {
+        $svc = Get-Service $svcName -ErrorAction SilentlyContinue
+        if ($svc) {
+            if ($svc.Status -ne 'Running') { try { Start-Service $svcName -ErrorAction Stop } catch {} }
+            if ((Get-Service $svcName).Status -eq 'Running') { Log "SQLEXPRESS running (poll $i)"; return $true }
+        }
+        Start-Sleep -Seconds 10
+    }
+    Log 'SQLEXPRESS service never reached Running state'
+    return $false
+}
 function Setup-SqlDb($dbName) {
     $sqlcmd = Find-SqlCmd
     if (-not $sqlcmd) { Log 'sqlcmd NOT FOUND'; return $false }
@@ -71,7 +120,7 @@ function Setup-SqlDb($dbName) {
     foreach ($s in $svcs) { Log "service $($s.Name): $($s.Status)"; if ($s.Status -ne 'Running') { try { Start-Service $s.Name -ErrorAction Stop; Log "started $($s.Name)" } catch { Log "start FAILED $($s.Name): $($_.Exception.Message)" } } }
     Start-Sleep -Seconds 5
     $q = "IF DB_ID('$dbName') IS NULL CREATE DATABASE [$dbName]; IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name='lab') CREATE LOGIN [lab] WITH PASSWORD='Lab!Pass2026', CHECK_POLICY=OFF; USE [$dbName]; IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name='lab') CREATE USER [lab] FOR LOGIN [lab]; ALTER ROLE db_owner ADD MEMBER [lab];"
-    $out = & $sqlcmd -E -S localhost -Q $q -b 2>&1
+    $out = & $sqlcmd -E -S 'localhost\SQLEXPRESS' -Q $q -b 2>&1
     Log "sql setup exit=$LASTEXITCODE out=$($out -join ' ')"
     return ($LASTEXITCODE -eq 0)
 }
@@ -116,9 +165,20 @@ try {
     $dlSha = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
     Log "downloaded sha256=$dlSha expected=$zipSha match=$($dlSha -eq $zipSha)"
     Expand-Archive -Path $zipPath -DestinationPath 'C:\lab\mojo-pkg' -Force
-    $wwwroot = Get-ChildItem 'C:\lab\mojo-pkg' -Directory -Recurse -Filter 'wwwroot' | Select-Object -First 1
-    if (-not $wwwroot) { throw 'wwwroot folder not found in package' }
-    Log "wwwroot: $($wwwroot.FullName)"
+    # --- enumerate the package's ACTUAL layout (previous run died assuming a wwwroot folder) ---
+    $layoutFile = Join-Path $OutDir 'layout.txt'
+    '=== top-level ===' | Out-File $layoutFile -Encoding utf8
+    Get-ChildItem 'C:\lab\mojo-pkg' | ForEach-Object { "{0} {1}" -f $(if ($_.PSIsContainer) { 'DIR ' } else { 'FILE' }), $_.Name } | Out-File $layoutFile -Append -Encoding utf8
+    '' | Out-File $layoutFile -Append -Encoding utf8
+    '=== second level ===' | Out-File $layoutFile -Append -Encoding utf8
+    Get-ChildItem 'C:\lab\mojo-pkg' -Directory | ForEach-Object { $d = $_; Get-ChildItem $d.FullName | ForEach-Object { "{0} {1}\{2}" -f $(if ($_.PSIsContainer) { 'DIR ' } else { 'FILE' }), $d.Name, $_.Name } } | Out-File $layoutFile -Append -Encoding utf8
+    Get-Content $layoutFile | ForEach-Object { Log "layout: $_" }
+    # --- locate the web root: folder containing the site Web.config (shallowest match wins) ---
+    $webConfigs = Get-ChildItem 'C:\lab\mojo-pkg' -Recurse -Filter 'Web.config' -File | Sort-Object { $_.FullName.Length }
+    foreach ($wc in $webConfigs) { Log "layout: Web.config candidate: $($wc.FullName)" }
+    if (-not $webConfigs) { throw 'no Web.config found anywhere in package - cannot identify web root' }
+    $wwwroot = $webConfigs[0].Directory
+    Log "web root (folder containing Web.config): $($wwwroot.FullName)"
     $siteDir = 'C:\inetpub\mojoportal'
     New-Item -ItemType Directory -Force -Path $siteDir | Out-Null
     Copy-Item (Join-Path $wwwroot.FullName '*') $siteDir -Recurse -Force
@@ -131,13 +191,16 @@ try {
     Log "BASELINE machineKey found=$($base.Found) valPrefix=$($base.ValPrefix) decPrefix=$($base.DecPrefix) valIsKnownPublic=$($base.ValIsKnownPublic) decIsKnownPublic=$($base.DecIsKnownPublic)"
     Log "BASELINE Web.config sha256=$baseFileHash"
 
-    # --- database ---
-    $dbOk = Setup-SqlDb 'mojoportal'
+    # --- database (runner ships no SQL Server instance - install Express first) ---
+    $sqlOk = Install-SqlExpress
+    Log "sql express ready: $sqlOk"
+    $dbOk = $false
+    if ($sqlOk) { $dbOk = Setup-SqlDb 'mojoportal' }
     Log "db ready: $dbOk"
     if ($dbOk) {
         $cfg = Get-Content $cfgPath -Raw
         if ($cfg -match 'MSSQLConnectionString') {
-            $newCfg = [regex]::Replace($cfg, '(<add key="MSSQLConnectionString" value=")[^"]*(")', '${1}server=localhost;database=mojoportal;uid=lab;pwd=Lab!Pass2026;${2}')
+            $newCfg = [regex]::Replace($cfg, '(<add key="MSSQLConnectionString" value=")[^"]*(")', '${1}server=localhost\SQLEXPRESS;database=mojoportal;uid=lab;pwd=Lab!Pass2026;${2}')
             if ($newCfg -ne $cfg) { Set-Content $cfgPath $newCfg -Encoding UTF8; Log 'connection string set (MSSQLConnectionString)' }
             else { Log 'connection string regex did not change config' }
         } else { Log 'MSSQLConnectionString key not found in Web.config' }

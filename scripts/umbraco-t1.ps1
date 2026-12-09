@@ -162,36 +162,117 @@ con.close()
     Log "login writer wrongpass: $(Login-Status $WriterEmail 'WrongPass!999') (expect 401)"
     Log "login admin correct: $(Login-Status $AdminEmail $AdminPass) (expect 200)"
 
+    $AuthDebugFile = Join-Path $OutDir 'auth-debug.txt'
+    function ADebug($m) {
+        $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $m
+        Write-Host $line
+        Add-Content -Path $AuthDebugFile -Value $line -Encoding utf8
+        Add-Content -Path $LogFile -Value $line -Encoding utf8
+    }
+    function Redact($s) {
+        if (-not $s) { return '' }
+        $t = [string]$s
+        $t = $t -replace '(?i)(code["''=:\s%]+)([A-Za-z0-9_\-\.]{6})[A-Za-z0-9_\-\.]+', '$1$2[redacted]'
+        $t = $t -replace '(?i)(access_token["''=:\s]+)([A-Za-z0-9_\-\.]{6})[A-Za-z0-9_\-\.]+', '$1$2[redacted]'
+        $t = $t -replace '(?i)(id_token["''=:\s]+)([A-Za-z0-9_\-\.]{6})[A-Za-z0-9_\-\.]+', '$1$2[redacted]'
+        return $t
+    }
+    function Extract-Code($text) {
+        if (-not $text) { return $null }
+        if ($text -match '[?&]code=([^&\s"'']+)') { return [uri]::UnescapeDataString($Matches[1]) }
+        if ($text -match 'name="code"\s+value="([^"]+)"') { return $Matches[1] }
+        if ($text -match 'value="([^"]+)"\s+name="code"') { return $Matches[1] }
+        if ($text -match "name='code'\s+value='([^']+)'") { return $Matches[1] }
+        if ($text -match '"code"\s*:\s*"([^"]+)"') { return $Matches[1] }
+        return $null
+    }
+    function Raw-Get($url, $session) {
+        # GET with NO redirect following; returns status, Location, body, raw error - logs everything (redacted)
+        try {
+            $r = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 30 -WebSession $session -MaximumRedirection 0
+            return @{ Status = [int]$r.StatusCode; Location = $r.Headers['Location']; Body = $r.Content; Error = $null }
+        } catch {
+            $status = 0; $loc = $null; $body = ''
+            $resp = $_.Exception.Response
+            if ($resp) {
+                try { $status = [int]$resp.StatusCode } catch {}
+                try { $loc = $resp.Headers['Location'] } catch {}
+                try { $sr = New-Object IO.StreamReader($resp.GetResponseStream()); $body = $sr.ReadToEnd() } catch {}
+            }
+            return @{ Status = $status; Location = $loc; Body = $body; Error = $_.Exception.Message }
+        }
+    }
     function Get-Token($user, $pass) {
+        ADebug "=== token flow for $user ==="
         $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-        $loginResp = Invoke-WebRequest -Uri "$Base/umbraco/management/api/v1/security/back-office/login" -Method POST -ContentType 'application/json' -Body (@{ username = $user; password = $pass } | ConvertTo-Json) -UseBasicParsing -TimeoutSec 30 -WebSession $session
-        Log "token-flow $user login status=$($loginResp.StatusCode)"
+        # step 0: login POST through the SAME cookie session the authorize call will use
+        try {
+            $loginResp = Invoke-WebRequest -Uri "$Base/umbraco/management/api/v1/security/back-office/login" -Method POST -ContentType 'application/json' -Body (@{ username = $user; password = $pass } | ConvertTo-Json) -UseBasicParsing -TimeoutSec 30 -WebSession $session
+            ADebug "step login POST $user -> status=$($loginResp.StatusCode)"
+        } catch {
+            ADebug "step login POST $user -> EXCEPTION $($_.Exception.Message)"
+            throw "login POST failed for $user"
+        }
+        $cookieNames = @()
+        try { $cookieNames = $session.Cookies.GetCookies([uri]$Base) | ForEach-Object { $_.Name } } catch {}
+        ADebug "session cookies after login: $($cookieNames -join ',')"
         $verifier = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 64 | ForEach-Object { [char]$_ })
         $sha = [System.Security.Cryptography.SHA256]::Create()
         $challengeBytes = $sha.ComputeHash([System.Text.Encoding]::ASCII.GetBytes($verifier))
         $challenge = [Convert]::ToBase64String($challengeBytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
         $redirect = "$Base/umbraco/oauth_complete"
         $authUrl = "$Base/umbraco/management/api/v1/security/back-office/authorize?client_id=umbraco-back-office&response_type=code&redirect_uri=$([uri]::EscapeDataString($redirect))&code_challenge=$challenge&code_challenge_method=S256&state=t1lab"
+        # step-by-step authorize walk: no auto-redirects, log every status + Location
         $code = $null
-        try {
-            $ar = Invoke-WebRequest -Uri $authUrl -UseBasicParsing -TimeoutSec 30 -WebSession $session -MaximumRedirection 0
-            if ($ar.Content -match 'name="code" value="([^"]+)"') { $code = $Matches[1] }
-        } catch {
-            $resp = $_.Exception.Response
-            if ($resp) {
-                $loc = $resp.Headers['Location']
-                Log "token-flow $user authorize redirect: $loc"
-                if ($loc -match '[?&]code=([^&]+)') { $code = [uri]::UnescapeDataString($Matches[1]) }
-                if (-not $code) {
-                    try { $sr = New-Object IO.StreamReader($resp.GetResponseStream()); $b = $sr.ReadToEnd(); if ($b -match 'name="code" value="([^"]+)"') { $code = $Matches[1] } } catch {}
-                }
+        $currentUrl = $authUrl
+        $reauthed = $false
+        for ($hop = 1; $hop -le 10 -and -not $code; $hop++) {
+            $res = Raw-Get $currentUrl $session
+            ADebug "hop $hop GET $(Redact $currentUrl) -> status=$($res.Status) location=$(Redact $res.Location) error=$($res.Error)"
+            if ($res.Location) {
+                $c = Extract-Code $res.Location
+                if ($c) { $code = $c; ADebug "hop $hop code found in Location (len $($code.Length), prefix $(Redact $code))"; break }
             }
+            if ($res.Body) {
+                $c = Extract-Code $res.Body
+                if ($c) { $code = $c; ADebug "hop $hop code found in body (form_post?) (len $($code.Length), prefix $(Redact $code))"; break }
+                $snippet = (Redact ($res.Body -replace '\s+', ' '))
+                ADebug "hop $hop body snippet: $($snippet.Substring(0, [Math]::Min(600, $snippet.Length)))"
+            }
+            if ($res.Location) {
+                $next = $res.Location
+                if ($next -notmatch '^https?://') { $next = "$Base$next" }
+                if (($next -match '/login' -or $next -match '/umbraco/?($|\?)') -and -not $reauthed) {
+                    # bounced to a login page: re-POST credentials through the same session, then restart authorize
+                    ADebug "hop $hop redirect points at a login page - re-authenticating in-session and restarting authorize"
+                    try {
+                        $lr2 = Invoke-WebRequest -Uri "$Base/umbraco/management/api/v1/security/back-office/login" -Method POST -ContentType 'application/json' -Body (@{ username = $user; password = $pass } | ConvertTo-Json) -UseBasicParsing -TimeoutSec 30 -WebSession $session
+                        ADebug "re-auth login POST -> status=$($lr2.StatusCode)"
+                    } catch { ADebug "re-auth login POST EXCEPTION $($_.Exception.Message)" }
+                    $reauthed = $true
+                    $currentUrl = $authUrl
+                    continue
+                }
+                $currentUrl = $next
+                continue
+            }
+            break
         }
-        if (-not $code) { throw "no authorization code obtained for $user" }
-        Log "token-flow $user got code (len $($code.Length))"
-        $tokenResp = Invoke-WebRequest -Uri "$Base/umbraco/management/api/v1/security/back-office/token" -Method POST -ContentType 'application/x-www-form-urlencoded' -Body @{ grant_type = 'authorization_code'; client_id = 'umbraco-back-office'; code = $code; redirect_uri = $redirect; code_verifier = $verifier } -UseBasicParsing -TimeoutSec 30
-        $tok = ($tokenResp.Content | ConvertFrom-Json).access_token
-        Log "token-flow $user token obtained: $([bool]$tok)"
+        if (-not $code) { throw "no authorization code obtained for $user (see out/auth-debug.txt)" }
+        ADebug "token exchange for $user ..."
+        try {
+            $tokenResp = Invoke-WebRequest -Uri "$Base/umbraco/management/api/v1/security/back-office/token" -Method POST -ContentType 'application/x-www-form-urlencoded' -Body @{ grant_type = 'authorization_code'; client_id = 'umbraco-back-office'; code = $code; redirect_uri = $redirect; code_verifier = $verifier } -UseBasicParsing -TimeoutSec 30
+            $tok = ($tokenResp.Content | ConvertFrom-Json).access_token
+            ADebug "token POST -> status=$($tokenResp.StatusCode) token obtained: $([bool]$tok)"
+        } catch {
+            $status = 0; $body = ''
+            if ($_.Exception.Response) {
+                try { $status = [int]$_.Exception.Response.StatusCode } catch {}
+                try { $sr = New-Object IO.StreamReader($_.Exception.Response.GetResponseStream()); $body = $sr.ReadToEnd() } catch {}
+            }
+            ADebug "token POST FAILED status=$status body: $(Redact (Snip $body)) error=$($_.Exception.Message)"
+            throw "token exchange failed for $user (status $status)"
+        }
         return $tok
     }
 

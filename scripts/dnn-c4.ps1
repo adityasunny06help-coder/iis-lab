@@ -63,6 +63,55 @@ function Find-SqlCmd {
     if ($hits) { return $hits.FullName }
     return $null
 }
+$SaPassword = 'Lab!Sql2026x'
+function Install-SqlExpress {
+    $svcName = 'MSSQL$SQLEXPRESS'
+    $svc = Get-Service $svcName -ErrorAction SilentlyContinue
+    if ($svc) {
+        if ($svc.Status -ne 'Running') { try { Start-Service $svcName -ErrorAction Stop } catch { Log "start SQLEXPRESS failed: $($_.Exception.Message)" } }
+        Log "SQLEXPRESS service: $((Get-Service $svcName -ErrorAction SilentlyContinue).Status)"
+        return ((Get-Service $svcName -ErrorAction SilentlyContinue).Status -eq 'Running')
+    }
+    Log 'no SQLEXPRESS instance - installing SQL Server 2022 Express from Microsoft download...'
+    $exe = 'C:\lab\SQLEXPR_x64_ENU.exe'
+    New-Item -ItemType Directory -Force -Path 'C:\lab' | Out-Null
+    if (-not (Test-Path $exe)) {
+        $urls = @(
+            'https://download.microsoft.com/download/5/1/4/5145fe04-4eb9-4667-9ca2-5a9fa3006772/SQLEXPR_x64_ENU.exe',
+            'https://download.microsoft.com/download/7/c/1/7c14e92e-bdcb-4f89-b7c5-48f0da24888f/SQLEXPR_x64_ENU.exe'
+        )
+        foreach ($u in $urls) {
+            try {
+                Log "downloading SQL Express installer: $u"
+                Invoke-WebRequest -Uri $u -OutFile $exe -TimeoutSec 1200 -UseBasicParsing
+                if ((Get-Item $exe).Length -gt 100MB) { Log "installer downloaded: $([Math]::Round((Get-Item $exe).Length/1MB,1)) MB"; break }
+                Log 'downloaded file too small - trying next URL'; Remove-Item $exe -Force -ErrorAction SilentlyContinue
+            } catch { Log "download failed ($u): $($_.Exception.Message)" }
+        }
+    }
+    if (-not (Test-Path $exe)) {
+        Log 'direct download failed - trying chocolatey package sql-server-express'
+        $choco = Get-Command choco -ErrorAction SilentlyContinue
+        if ($choco) {
+            & choco install sql-server-express -y --no-progress 2>&1 | ForEach-Object { Log "choco: $_" }
+        }
+    } else {
+        $args = "/Q /ACTION=Install /FEATURES=SQLENGINE /INSTANCENAME=SQLEXPRESS /SQLSVCACCOUNT=`"NT AUTHORITY\SYSTEM`" /SQLSYSADMINACCOUNTS=`"BUILTIN\Administrators`" /IACCEPTSQLSERVERLICENSETERMS /SECURITYMODE=SQL /SAPWD=$SaPassword /TCPENABLED=1 /NPENABLED=1 /SQLSVCSTARTUPTYPE=Automatic /HIDECONSOLE"
+        Log "running SQL Express setup (unattended, several minutes)..."
+        $p = Start-Process -FilePath $exe -ArgumentList $args -Wait -PassThru -NoNewWindow
+        Log "SQL Express setup exit code: $($p.ExitCode) (0 or 3010 = ok)"
+    }
+    for ($i = 1; $i -le 30; $i++) {
+        $svc = Get-Service $svcName -ErrorAction SilentlyContinue
+        if ($svc) {
+            if ($svc.Status -ne 'Running') { try { Start-Service $svcName -ErrorAction Stop } catch {} }
+            if ((Get-Service $svcName).Status -eq 'Running') { Log "SQLEXPRESS running (poll $i)"; return $true }
+        }
+        Start-Sleep -Seconds 10
+    }
+    Log 'SQLEXPRESS service never reached Running state'
+    return $false
+}
 function Setup-SqlDb($dbName) {
     $sqlcmd = Find-SqlCmd
     if (-not $sqlcmd) { Log 'sqlcmd NOT FOUND'; return $false }
@@ -71,7 +120,7 @@ function Setup-SqlDb($dbName) {
     foreach ($s in $svcs) { Log "service $($s.Name): $($s.Status)"; if ($s.Status -ne 'Running') { try { Start-Service $s.Name -ErrorAction Stop; Log "started $($s.Name)" } catch { Log "start FAILED $($s.Name): $($_.Exception.Message)" } } }
     Start-Sleep -Seconds 5
     $q = "IF DB_ID('$dbName') IS NULL CREATE DATABASE [$dbName]; IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name='lab') CREATE LOGIN [lab] WITH PASSWORD='Lab!Pass2026', CHECK_POLICY=OFF; USE [$dbName]; IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name='lab') CREATE USER [lab] FOR LOGIN [lab]; ALTER ROLE db_owner ADD MEMBER [lab];"
-    $out = & $sqlcmd -E -S localhost -Q $q -b 2>&1
+    $out = & $sqlcmd -E -S 'localhost\SQLEXPRESS' -Q $q -b 2>&1
     Log "sql setup exit=$LASTEXITCODE out=$($out -join ' ')"
     return ($LASTEXITCODE -eq 0)
 }
@@ -122,11 +171,14 @@ try {
     }
     Log 'route note: installer entry points in package are Install.aspx / InstallWizard.aspx; UpdateMachineKey is called from those code paths (source audit). A route that copies this web.config and restores a pre-built DB without hitting the installer keeps the baseline key.'
 
-    # --- database + connection string ---
+    # --- database + connection string (runner ships no SQL Server instance - install Express first) ---
+    $sqlOk = Install-SqlExpress
+    Log "sql express ready: $sqlOk"
+    if (-not $sqlOk) { throw 'SQL Server Express install failed on runner - wizard cannot run (see setup log above)' }
     $dbOk = Setup-SqlDb 'DNNLab'
     Log "db ready: $dbOk"
-    if (-not $dbOk) { throw 'No SQL Server available on runner - wizard cannot run' }
-    $conn = 'Server=localhost;Database=DNNLab;User ID=lab;Password=Lab!Pass2026;TrustServerCertificate=True'
+    if (-not $dbOk) { throw 'SQL Server present but DNNLab database/login setup failed - wizard cannot run' }
+    $conn = 'Server=localhost\SQLEXPRESS;Database=DNNLab;User ID=lab;Password=Lab!Pass2026;TrustServerCertificate=True'
     $cfg = Get-Content $cfgPath -Raw
     $cfg = [regex]::Replace($cfg, '(<add name="SiteSqlServer" connectionString=")[^"]*(")', "`${1}$conn`${2}")
     $cfg = [regex]::Replace($cfg, '(<add key="SiteSqlServer" value=")[^"]*(")', "`${1}$conn`${2}")
@@ -164,6 +216,8 @@ try {
             return @{ Status = $status; Body = $body; Error = $_.Exception.Message }
         }
     }
+    $ia = Req 'http://localhost:8082/Install/Install.aspx' 'GET' $null 120
+    Log "Install.aspx GET status=$($ia.Status) err=$($ia.Error) len=$($ia.Body.Length)"
     $w = Req 'http://localhost:8082/Install/InstallWizard.aspx' 'GET' $null 120
     Log "wizard GET status=$($w.Status) err=$($w.Error) len=$($w.Body.Length)"
     Start-Sleep -Seconds 3
@@ -185,6 +239,7 @@ try {
         if ($h.Status -eq 200 -and $h.Body -notmatch 'InstallWizard') { $installed = $true; break }
     }
     Log "installed=$installed"
+    Log 'route used: wizard auto-install via Install/InstallWizard.aspx?executeinstall=1 (Install.aspx also probed first). Non-wizard route used: False.'
 
     # --- post-install key state ---
     $post = Get-MachineKeyInfo $cfgPath
