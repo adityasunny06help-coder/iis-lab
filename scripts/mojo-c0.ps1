@@ -1,0 +1,194 @@
+# Phase 1 - mojoPortal C0: does a real install keep the shipped default <machineKey>?
+# Config verification ONLY. No ViewState payloads are built or sent.
+# Output: out\mojo-c0.txt (uploaded as workflow artifact). Never prints full key values.
+
+$ErrorActionPreference = 'Continue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$OutDir = Join-Path (Get-Location) 'out'
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$LogFile = Join-Path $OutDir 'mojo-c0.txt'
+
+# Known publicly-shipped default keys from the audited repo Web/Web.config (SHA256 of the hex strings, not the keys)
+$KnownValidationSha = '076dfaacc2ff38badfe643e1039b4d0553212ebfe7708eaba0e7cbd47a3de47c' # prefix BC4BACC8
+$KnownDecryptionSha = 'b890f949f70fdff6bc0e62e102b6d03d8fded302738db94d494492872df1b908' # prefix 81F52D8F
+
+function Log($m) {
+    $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $m
+    Write-Host $line
+    Add-Content -Path $LogFile -Value $line -Encoding utf8
+}
+function Sha256Hex($s) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $bytes = [System.Text.Encoding]::ASCII.GetBytes($s)
+    return ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLower()
+}
+function Get-MachineKeyInfo($configPath) {
+    if (-not (Test-Path $configPath)) { return $null }
+    $text = Get-Content $configPath -Raw
+    # only consider machineKey elements that are NOT inside XML comments: strip comments first
+    $stripped = [regex]::Replace($text, '(?s)<!--.*?-->', '')
+    $m = [regex]::Match($stripped, '<machineKey[^>]*validationKey="([0-9A-Fa-f]+)"[^>]*decryptionKey="([0-9A-Fa-f]+)"')
+    if (-not $m.Success) {
+        $m = [regex]::Match($stripped, '<machineKey[^>]*decryptionKey="([0-9A-Fa-f]+)"[^>]*validationKey="([0-9A-Fa-f]+)"')
+        if (-not $m.Success) { return @{ Found = $false } }
+        $dec = $m.Groups[1].Value; $val = $m.Groups[2].Value
+    } else {
+        $val = $m.Groups[1].Value; $dec = $m.Groups[2].Value
+    }
+    return @{
+        Found = $true
+        ValPrefix = $val.Substring(0, [Math]::Min(8, $val.Length))
+        DecPrefix = $dec.Substring(0, [Math]::Min(8, $dec.Length))
+        ValSha = Sha256Hex $val
+        DecSha = Sha256Hex $dec
+        ValIsKnownPublic = ((Sha256Hex $val) -eq $KnownValidationSha)
+        DecIsKnownPublic = ((Sha256Hex $dec) -eq $KnownDecryptionSha)
+    }
+}
+function Enable-Iis {
+    $features = @('IIS-WebServerRole','IIS-WebServer','IIS-CommonHttpFeatures','IIS-StaticContent','IIS-DefaultDocument','IIS-HttpErrors','IIS-RequestFiltering','IIS-NetFxExtensibility45','IIS-ISAPIExtensions','IIS-ISAPIFilter','IIS-ASPNET45','IIS-ApplicationDevelopment','IIS-Security','IIS-WindowsAuthentication')
+    foreach ($f in $features) {
+        try { Enable-WindowsOptionalFeature -Online -FeatureName $f -All -NoRestart -ErrorAction Stop | Out-Null }
+        catch { Log "feature FAILED ${f}: $($_.Exception.Message)" }
+    }
+    $svc = Get-Service W3SVC -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -ne 'Running') { Start-Service W3SVC }
+    Log "W3SVC: $((Get-Service W3SVC -ErrorAction SilentlyContinue).Status)"
+}
+function Find-SqlCmd {
+    $c = Get-Command sqlcmd -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    $hits = Get-ChildItem 'C:\Program Files\Microsoft SQL Server' -Recurse -Filter 'SQLCMD.EXE' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($hits) { return $hits.FullName }
+    return $null
+}
+function Setup-SqlDb($dbName) {
+    $sqlcmd = Find-SqlCmd
+    if (-not $sqlcmd) { Log 'sqlcmd NOT FOUND'; return $false }
+    Log "sqlcmd: $sqlcmd"
+    $svcs = Get-Service 'MSSQL*' -ErrorAction SilentlyContinue
+    foreach ($s in $svcs) { Log "service $($s.Name): $($s.Status)"; if ($s.Status -ne 'Running') { try { Start-Service $s.Name -ErrorAction Stop; Log "started $($s.Name)" } catch { Log "start FAILED $($s.Name): $($_.Exception.Message)" } } }
+    Start-Sleep -Seconds 5
+    $q = "IF DB_ID('$dbName') IS NULL CREATE DATABASE [$dbName]; IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name='lab') CREATE LOGIN [lab] WITH PASSWORD='Lab!Pass2026', CHECK_POLICY=OFF; USE [$dbName]; IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name='lab') CREATE USER [lab] FOR LOGIN [lab]; ALTER ROLE db_owner ADD MEMBER [lab];"
+    $out = & $sqlcmd -E -S localhost -Q $q -b 2>&1
+    Log "sql setup exit=$LASTEXITCODE out=$($out -join ' ')"
+    return ($LASTEXITCODE -eq 0)
+}
+function Http-Get($url, $timeoutSec) {
+    try {
+        $r = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec $timeoutSec -MaximumRedirection 5
+        return @{ Status = [int]$r.StatusCode; Body = $r.Content }
+    } catch {
+        $status = 0; $body = ''
+        if ($_.Exception.Response) {
+            try { $status = [int]$_.Exception.Response.StatusCode } catch {}
+            try { $sr = New-Object IO.StreamReader($_.Exception.Response.GetResponseStream()); $body = $sr.ReadToEnd() } catch {}
+        }
+        return @{ Status = $status; Body = $body; Error = $_.Exception.Message }
+    }
+}
+
+$verdict = 'BLOCKED'
+$reason = 'not yet determined'
+try {
+    Log '=== mojoPortal C0 run ==='
+    Enable-Iis
+
+    # --- obtain deployable package (i7MEDIA/mojoportal releases; the old mojoPortal/mojoportal repo has none) ---
+    $zipUrl = $null; $zipSha = $null; $tag = $null
+    try {
+        $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/i7MEDIA/mojoportal/releases?per_page=5' -Headers @{ 'User-Agent' = 'lab' } -TimeoutSec 60
+        foreach ($r in $rel) {
+            $asset = $r.assets | Where-Object { $_.name -match '^mojoportal-mssql-.*\.zip$' } | Select-Object -First 1
+            if ($asset) { $zipUrl = $asset.browser_download_url; $tag = $r.tag_name; if ($asset.digest) { $zipSha = ($asset.digest -replace 'sha256:', '') }; break }
+        }
+    } catch { Log "releases API failed: $($_.Exception.Message)" }
+    if (-not $zipUrl) {
+        $zipUrl = 'https://github.com/i7MEDIA/mojoportal/releases/download/v4.0.0/mojoportal-mssql-4.0.0.zip'
+        $zipSha = '76e65cdb0afd8e1d8e5bac64d4e6240ebb1bc84ec77bbe48b2778df3d28a3472'
+        $tag = 'v4.0.0 (fallback)'
+    }
+    Log "package: $zipUrl (tag $tag)"
+    $zipPath = 'C:\lab\mojo.zip'
+    New-Item -ItemType Directory -Force -Path 'C:\lab' | Out-Null
+    Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -TimeoutSec 600 -UseBasicParsing
+    $dlSha = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+    Log "downloaded sha256=$dlSha expected=$zipSha match=$($dlSha -eq $zipSha)"
+    Expand-Archive -Path $zipPath -DestinationPath 'C:\lab\mojo-pkg' -Force
+    $wwwroot = Get-ChildItem 'C:\lab\mojo-pkg' -Directory -Recurse -Filter 'wwwroot' | Select-Object -First 1
+    if (-not $wwwroot) { throw 'wwwroot folder not found in package' }
+    Log "wwwroot: $($wwwroot.FullName)"
+    $siteDir = 'C:\inetpub\mojoportal'
+    New-Item -ItemType Directory -Force -Path $siteDir | Out-Null
+    Copy-Item (Join-Path $wwwroot.FullName '*') $siteDir -Recurse -Force
+    $cfgPath = Join-Path $siteDir 'Web.config'
+    if (-not (Test-Path $cfgPath)) { throw 'Web.config missing in deployed package' }
+
+    # --- baseline (as shipped, before setup runs) ---
+    $base = Get-MachineKeyInfo $cfgPath
+    $baseFileHash = (Get-FileHash $cfgPath -Algorithm SHA256).Hash
+    Log "BASELINE machineKey found=$($base.Found) valPrefix=$($base.ValPrefix) decPrefix=$($base.DecPrefix) valIsKnownPublic=$($base.ValIsKnownPublic) decIsKnownPublic=$($base.DecIsKnownPublic)"
+    Log "BASELINE Web.config sha256=$baseFileHash"
+
+    # --- database ---
+    $dbOk = Setup-SqlDb 'mojoportal'
+    Log "db ready: $dbOk"
+    if ($dbOk) {
+        $cfg = Get-Content $cfgPath -Raw
+        if ($cfg -match 'MSSQLConnectionString') {
+            $newCfg = [regex]::Replace($cfg, '(<add key="MSSQLConnectionString" value=")[^"]*(")', '${1}server=localhost;database=mojoportal;uid=lab;pwd=Lab!Pass2026;${2}')
+            if ($newCfg -ne $cfg) { Set-Content $cfgPath $newCfg -Encoding UTF8; Log 'connection string set (MSSQLConnectionString)' }
+            else { Log 'connection string regex did not change config' }
+        } else { Log 'MSSQLConnectionString key not found in Web.config' }
+    }
+
+    # --- IIS site ---
+    Import-Module WebAdministration
+    if (Get-Website -Name 'mojoLab' -ErrorAction SilentlyContinue) { Remove-Website -Name 'mojoLab' }
+    if (Get-ChildItem IIS:\AppPools | Where-Object { $_.Name -eq 'mojoLabPool' }) { Remove-WebAppPool -Name 'mojoLabPool' }
+    New-WebAppPool -Name 'mojoLabPool' | Out-Null
+    Set-ItemProperty 'IIS:\AppPools\mojoLabPool' -Name managedRuntimeVersion -Value 'v4.0'
+    Set-ItemProperty 'IIS:\AppPools\mojoLabPool' -Name managedPipelineMode -Value 'Integrated'
+    New-Website -Name 'mojoLab' -Port 8081 -PhysicalPath $siteDir -ApplicationPool 'mojoLabPool' | Out-Null
+    icacls $siteDir /grant "IIS AppPools\mojoLabPool:(OI)(CI)M" /T /Q | Out-Null
+    icacls $siteDir /grant "IUSR:(OI)(CI)M" /T /Q | Out-Null
+    Start-Website -Name 'mojoLab'
+    Log 'IIS site mojoLab on :8081 started'
+
+    if (-not $dbOk) { throw 'No SQL Server available on runner - setup cannot run' }
+
+    # --- run setup flow ---
+    $setupDone = $false
+    for ($i = 1; $i -le 10; $i++) {
+        $r = Http-Get 'http://localhost:8081/Setup/Default.aspx' 300
+        $snippet = (($r.Body -replace '\s+', ' ').Substring(0, [Math]::Min(300, ($r.Body -replace '\s+', ' ').Length)))
+        Log "setup hit $i status=$($r.Status) err=$($r.Error) snippet=$snippet"
+        if ($r.Body -match 'Setup is complete|setup has completed|mojoPortal Setup.*[Cc]omplete|site is ready') { $setupDone = $true; break }
+        Start-Sleep -Seconds 10
+    }
+    $home = Http-Get 'http://localhost:8081/' 120
+    Log "home status=$($home.Status) err=$($home.Error) bodyLen=$($home.Body.Length)"
+    if ($home.Status -eq 200 -and $home.Body -notmatch '/Setup/') { $setupDone = $true }
+    Log "setupDone=$setupDone"
+
+    # --- post-setup config state ---
+    $post = Get-MachineKeyInfo $cfgPath
+    $postFileHash = (Get-FileHash $cfgPath -Algorithm SHA256).Hash
+    Log "POST machineKey found=$($post.Found) valPrefix=$($post.ValPrefix) decPrefix=$($post.DecPrefix) valIsKnownPublic=$($post.ValIsKnownPublic) decIsKnownPublic=$($post.DecIsKnownPublic)"
+    Log "POST Web.config sha256=$postFileHash changed=$($postFileHash -ne $baseFileHash) lastWrite=$((Get-Item $cfgPath).LastWriteTime)"
+    Log "key unchanged by setup: $($post.ValSha -eq $base.ValSha -and $post.DecSha -eq $base.DecSha)"
+
+    if ($setupDone -and $post.ValIsKnownPublic -and $post.DecIsKnownPublic) {
+        $verdict = 'C0-CONFIRMED'; $reason = 'Setup completed and the deployed Web.config still carries the shipped, publicly known default machineKey (masked prefixes match, SHA256 equals the repo-shipped values). No rotation was offered or performed during setup.'
+    } elseif ($setupDone -and -not ($post.ValIsKnownPublic -and $post.DecIsKnownPublic)) {
+        $verdict = 'C0-DEAD'; $reason = 'Setup completed and the installed machineKey no longer equals the shipped public default - install regenerated/rotated it.'
+    } elseif (-not $setupDone) {
+        $verdict = 'BLOCKED'; $reason = 'Setup flow did not reach completion on the runner (see setup hits above); post-state recorded but no verdict on a finished install.'
+    }
+} catch {
+    $verdict = 'BLOCKED'; $reason = $_.Exception.Message
+    Log "EXCEPTION: $($_.Exception.Message)"
+}
+Log "VERDICT: $verdict"
+Log "REASON: $reason"

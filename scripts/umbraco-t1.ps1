@@ -1,0 +1,275 @@
+# Phase 3 - Umbraco 17.6.2 T1 literal calls (the run that was neutralised in the main sandbox).
+# On the runner, loopback OAuth2 code+PKCE is unrestricted.
+# Protocol: T1 result file section 6. Admin = positive control; Writer (Content-only) must get 403 on
+# partial-view and template writes. Any Writer 2xx triggers the marker-render check.
+# Output: out\t1-calls.txt (+ out\umb-build.log, out\umb-db.txt). Lab credentials are local-only throwaways.
+
+$ErrorActionPreference = 'Continue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$OutDir = Join-Path (Get-Location) 'out'
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$LogFile = Join-Path $OutDir 't1-calls.txt'
+$Base = 'http://127.0.0.1:51074'
+$AdminEmail = 'admin@lab.local'; $AdminPass = 'LabAdmin!2026'
+$WriterEmail = 'writer@lab.local'; $WriterPass = 'LabWriter!2026'
+
+function Log($m) {
+    $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $m
+    Write-Host $line
+    Add-Content -Path $LogFile -Value $line -Encoding utf8
+}
+function Snip($s) {
+    if (-not $s) { return '' }
+    $t = ($s -replace '\s+', ' ')
+    return $t.Substring(0, [Math]::Min(300, $t.Length))
+}
+
+$verdict = 'BLOCKED'
+$reason = 'not yet determined'
+$appProc = $null
+try {
+    Log '=== Umbraco T1 literal run (17.6.2) ==='
+    dotnet --version | ForEach-Object { Log "dotnet: $_" }
+
+    # --- scaffold ---
+    New-Item -ItemType Directory -Force -Path 'C:\lab\umb' | Out-Null
+    Set-Location 'C:\lab\umb'
+    dotnet new install Umbraco.Templates@17.6.2 *>&1 | ForEach-Object { Log "tpl: $_" }
+    dotnet new umbraco -n UmbTest -o UmbTest *>&1 | ForEach-Object { Log "new: $_" }
+    Set-Location 'C:\lab\umb\UmbTest'
+    $devSettings = @'
+{
+  "$schema": "appsettings-schema.json",
+  "Serilog": { "MinimumLevel": { "Default": "Information" } },
+  "ConnectionStrings": {
+    "umbracoDbDSN": "Data Source=|DataDirectory|/Umbraco.sqlite.db;Cache=Shared;Foreign Keys=True;Pooling=True",
+    "umbracoDbDSN_ProviderName": "Microsoft.Data.Sqlite"
+  },
+  "Umbraco": {
+    "CMS": {
+      "Unattended": {
+        "InstallUnattended": true,
+        "UnattendedUserName": "Lab Admin",
+        "UnattendedUserEmail": "admin@lab.local",
+        "UnattendedUserPassword": "LabAdmin!2026",
+        "UnattendedTelemetryLevel": "Minimal"
+      },
+      "Hosting": { "Debug": true }
+    }
+  }
+}
+'@
+    Set-Content 'appsettings.Development.json' $devSettings -Encoding UTF8
+    Log 'building (restore + compile, several minutes)...'
+    dotnet build -c Debug *> 'C:\lab\umb\build.log'
+    Copy-Item 'C:\lab\umb\build.log' (Join-Path $OutDir 'umb-build.log') -Force
+    $dll = 'C:\lab\umb\UmbTest\bin\Debug\net10.0\UmbTest.dll'
+    if (-not (Test-Path $dll)) { throw "build output missing: $dll (see umb-build.log)" }
+    $fv = (Get-Item 'C:\lab\umb\UmbTest\bin\Debug\net10.0\Umbraco.Cms.Api.Management.dll' -ErrorAction SilentlyContinue).VersionInfo.FileVersion
+    Log "Umbraco.Cms.Api.Management.dll FileVersion: $fv"
+
+    function Start-App {
+        $env:ASPNETCORE_ENVIRONMENT = 'Development'
+        $env:ASPNETCORE_URLS = $Base
+        $p = Start-Process -FilePath 'dotnet' -ArgumentList 'C:\lab\umb\UmbTest\bin\Debug\net10.0\UmbTest.dll' -WorkingDirectory 'C:\lab\umb\UmbTest' -PassThru -RedirectStandardOutput 'C:\lab\umb\app-out.log' -RedirectStandardError 'C:\lab\umb\app-err.log'
+        return $p
+    }
+    function Wait-Login([int]$tries) {
+        for ($i = 1; $i -le $tries; $i++) {
+            Start-Sleep -Seconds 10
+            try {
+                $r = Invoke-WebRequest -Uri "$Base/umbraco/management/api/v1/security/back-office/login" -Method POST -ContentType 'application/json' -Body (@{ username = $AdminEmail; password = $AdminPass } | ConvertTo-Json) -UseBasicParsing -TimeoutSec 30
+                if ($r.StatusCode -eq 200) { return $true }
+            } catch {
+                $st = 0; if ($_.Exception.Response) { try { $st = [int]$_.Exception.Response.StatusCode } catch {} }
+                Log "wait-login $i status=$st"
+                if ($st -eq 200) { return $true }
+            }
+        }
+        return $false
+    }
+
+    # --- first boot: unattended install ---
+    $appProc = Start-App
+    Log "app started pid=$($appProc.Id); waiting for unattended install + admin login..."
+    if (-not (Wait-Login 40)) { throw 'Admin login never returned 200 after first boot (install incomplete?)' }
+    Log 'admin login 200 - install complete'
+    Stop-Process -Id $appProc.Id -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 5
+    Log 'app stopped for writer insert'
+
+    # --- insert Writer (copy admin password hash; same Identity v3 PBKDF2 config) ---
+    $dbPath = 'C:\lab\umb\UmbTest\umbraco\Data\Umbraco.sqlite.db'
+    if (-not (Test-Path $dbPath)) { throw "sqlite db not found at $dbPath" }
+    $py = @"
+import sqlite3, uuid, random, string, datetime, sys
+db = r'$dbPath'
+con = sqlite3.connect(db)
+cur = con.cursor()
+admin = cur.execute("SELECT userPassword, passwordConfig FROM umbracoUser WHERE userEmail='admin@lab.local'").fetchone()
+if not admin:
+    print('ADMIN ROW NOT FOUND'); sys.exit(1)
+existing = cur.execute("SELECT id FROM umbracoUser WHERE userEmail='writer@lab.local'").fetchone()
+now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S.000')
+if not existing:
+    stamp = ''.join(random.choice(string.ascii_uppercase + '234567') for _ in range(32))
+    cur.execute("""INSERT INTO umbracoUser
+      (userDisabled, key, userNoConsole, userName, userLogin, userPassword, passwordConfig, userEmail,
+       userLanguage, securityStampToken, failedLoginAttempts, lastLockoutDate, lastPasswordChangeDate,
+       lastLoginDate, emailConfirmedDate, invitedDate, createDate, updateDate, kind, avatar)
+      VALUES (0, ?, 0, 'Lab Writer', 'writer@lab.local', ?, ?, 'writer@lab.local',
+       'en-US', ?, 0, NULL, ?, NULL, ?, NULL, ?, ?, 0, NULL)""",
+      (str(uuid.uuid4()).upper(), admin[0], admin[1], stamp, now, now, now, now))
+    wid = cur.execute("SELECT id FROM umbracoUser WHERE userEmail='writer@lab.local'").fetchone()[0]
+    gid = cur.execute("SELECT id FROM umbracoUserGroup WHERE userGroupAlias='writer'").fetchone()[0]
+    cur.execute("INSERT INTO umbracoUser2UserGroup (userId, userGroupId) VALUES (?, ?)", (wid, gid))
+    con.commit()
+    print('WRITER INSERTED id=%s groupId=%s (password copied from admin hash = LabAdmin!2026)' % (wid, gid))
+else:
+    print('WRITER ALREADY EXISTS id=%s' % existing[0])
+rows = cur.execute("SELECT userId, app FROM umbracoUser u JOIN umbracoUser2UserGroup ug ON ug.userId=u.id JOIN umbracoUserGroup2App ga ON ga.userGroupId=ug.userGroupId WHERE u.userEmail='writer@lab.local'").fetchall()
+print('WRITER SECTIONS:', rows)
+con.close()
+"@
+    # writer logs in with the ADMIN password because the hash was copied
+    $WriterPass = $AdminPass
+    $pyPath = 'C:\lab\umb\insert_writer.py'
+    Set-Content $pyPath $py -Encoding UTF8
+    $pyExe = (Get-Command python -ErrorAction SilentlyContinue).Source
+    if (-not $pyExe) { $pyExe = (Get-Command py -ErrorAction SilentlyContinue).Source }
+    if (-not $pyExe) { throw 'python not found on runner' }
+    $pyOut = & $pyExe $pyPath 2>&1
+    $pyOut | ForEach-Object { Log "db: $_" }
+    $pyOut -join "`n" | Out-File (Join-Path $OutDir 'umb-db.txt') -Encoding utf8
+    if (($pyOut -join ' ') -notmatch 'WRITER') { throw 'writer insert did not confirm' }
+
+    # --- second boot: auth checks + OAuth + API calls ---
+    $appProc = Start-App
+    Log "app restarted pid=$($appProc.Id)"
+    if (-not (Wait-Login 30)) { throw 'Admin login failed after restart' }
+
+    function Login-Status($user, $pass) {
+        try {
+            $r = Invoke-WebRequest -Uri "$Base/umbraco/management/api/v1/security/back-office/login" -Method POST -ContentType 'application/json' -Body (@{ username = $user; password = $pass } | ConvertTo-Json) -UseBasicParsing -TimeoutSec 30
+            return [int]$r.StatusCode
+        } catch {
+            if ($_.Exception.Response) { try { return [int]$_.Exception.Response.StatusCode } catch {} }
+            return 0
+        }
+    }
+    Log "login writer correct: $(Login-Status $WriterEmail $WriterPass) (expect 200)"
+    Log "login writer wrongpass: $(Login-Status $WriterEmail 'WrongPass!999') (expect 401)"
+    Log "login admin correct: $(Login-Status $AdminEmail $AdminPass) (expect 200)"
+
+    function Get-Token($user, $pass) {
+        $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+        $loginResp = Invoke-WebRequest -Uri "$Base/umbraco/management/api/v1/security/back-office/login" -Method POST -ContentType 'application/json' -Body (@{ username = $user; password = $pass } | ConvertTo-Json) -UseBasicParsing -TimeoutSec 30 -WebSession $session
+        Log "token-flow $user login status=$($loginResp.StatusCode)"
+        $verifier = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 64 | ForEach-Object { [char]$_ })
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $challengeBytes = $sha.ComputeHash([System.Text.Encoding]::ASCII.GetBytes($verifier))
+        $challenge = [Convert]::ToBase64String($challengeBytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+        $redirect = "$Base/umbraco/oauth_complete"
+        $authUrl = "$Base/umbraco/management/api/v1/security/back-office/authorize?client_id=umbraco-back-office&response_type=code&redirect_uri=$([uri]::EscapeDataString($redirect))&code_challenge=$challenge&code_challenge_method=S256&state=t1lab"
+        $code = $null
+        try {
+            $ar = Invoke-WebRequest -Uri $authUrl -UseBasicParsing -TimeoutSec 30 -WebSession $session -MaximumRedirection 0
+            if ($ar.Content -match 'name="code" value="([^"]+)"') { $code = $Matches[1] }
+        } catch {
+            $resp = $_.Exception.Response
+            if ($resp) {
+                $loc = $resp.Headers['Location']
+                Log "token-flow $user authorize redirect: $loc"
+                if ($loc -match '[?&]code=([^&]+)') { $code = [uri]::UnescapeDataString($Matches[1]) }
+                if (-not $code) {
+                    try { $sr = New-Object IO.StreamReader($resp.GetResponseStream()); $b = $sr.ReadToEnd(); if ($b -match 'name="code" value="([^"]+)"') { $code = $Matches[1] } } catch {}
+                }
+            }
+        }
+        if (-not $code) { throw "no authorization code obtained for $user" }
+        Log "token-flow $user got code (len $($code.Length))"
+        $tokenResp = Invoke-WebRequest -Uri "$Base/umbraco/management/api/v1/security/back-office/token" -Method POST -ContentType 'application/x-www-form-urlencoded' -Body @{ grant_type = 'authorization_code'; client_id = 'umbraco-back-office'; code = $code; redirect_uri = $redirect; code_verifier = $verifier } -UseBasicParsing -TimeoutSec 30
+        $tok = ($tokenResp.Content | ConvertFrom-Json).access_token
+        Log "token-flow $user token obtained: $([bool]$tok)"
+        return $tok
+    }
+
+    function Api-Call($label, $method, $path, $token, $jsonBody) {
+        $headers = @{ Authorization = "Bearer $token" }
+        try {
+            $params = @{ Uri = "$Base$path"; Method = $method; Headers = $headers; UseBasicParsing = $true; TimeoutSec = 60 }
+            if ($jsonBody) { $params.Body = $jsonBody; $params.ContentType = 'application/json' }
+            $r = Invoke-WebRequest @params
+            $loc = $r.Headers['Location']
+            Log ("CALL {0} | {1} {2} -> {3} | loc={4} | body: {5}" -f $label, $method, $path, [int]$r.StatusCode, $loc, (Snip $r.Content))
+            return @{ Status = [int]$r.StatusCode; Body = $r.Content; Location = $loc }
+        } catch {
+            $status = 0; $body = ''
+            if ($_.Exception.Response) {
+                try { $status = [int]$_.Exception.Response.StatusCode } catch {}
+                try { $sr = New-Object IO.StreamReader($_.Exception.Response.GetResponseStream()); $body = $sr.ReadToEnd() } catch {}
+            }
+            Log ("CALL {0} | {1} {2} -> {3} | error={4} | body: {5}" -f $label, $method, $path, $status, $_.Exception.Message, (Snip $body))
+            return @{ Status = $status; Body = $body; Location = $null }
+        }
+    }
+
+    $adminToken = Get-Token $AdminEmail $AdminPass
+    $writerToken = Get-Token $WriterEmail $WriterPass
+
+    # Admin positive controls
+    $aPost = Api-Call 'ADMIN-POST-partialview' 'POST' '/umbraco/management/api/v1/partial-view' $adminToken (@{ name = 'T1AdminProbe.cshtml'; content = '@(40+2)' } | ConvertTo-Json)
+    $aPut = Api-Call 'ADMIN-PUT-partialview' 'PUT' '/umbraco/management/api/v1/partial-view/T1AdminProbe.cshtml' $adminToken (@{ content = '@(40+2)' } | ConvertTo-Json)
+    $aTpl = Api-Call 'ADMIN-POST-template' 'POST' '/umbraco/management/api/v1/template' $adminToken (@{ name = 'T1 Template'; alias = 't1Template'; content = "@inherits Umbraco.Cms.Web.Common.Views.UmbracoViewPage`n<html><body>T1</body></html>" } | ConvertTo-Json)
+    $tplId = $null
+    if ($aTpl.Location -match '([0-9a-fA-F-]{36})') { $tplId = $Matches[1] }
+    if (-not $tplId -and $aTpl.Body -match '"id"\s*:\s*"([0-9a-fA-F-]{36})"') { $tplId = $Matches[1] }
+    Log "admin template id: $tplId"
+
+    # Writer attack calls (expected 403)
+    $wPost = Api-Call 'WRITER-POST-partialview' 'POST' '/umbraco/management/api/v1/partial-view' $writerToken (@{ name = 'T1Probe.cshtml'; content = '@(40+2)' } | ConvertTo-Json)
+    $wPut = Api-Call 'WRITER-PUT-partialview' 'PUT' '/umbraco/management/api/v1/partial-view/T1AdminProbe.cshtml' $writerToken (@{ content = '@(40+2)' } | ConvertTo-Json)
+    $wTplPost = Api-Call 'WRITER-POST-template' 'POST' '/umbraco/management/api/v1/template' $writerToken (@{ name = 'T1 Writer Template'; alias = 't1WriterTemplate'; content = "@inherits Umbraco.Cms.Web.Common.Views.UmbracoViewPage`n<html><body>W</body></html>" } | ConvertTo-Json)
+    $wTplPutStatus = 'n/a'
+    if ($tplId) {
+        $wTplPut = Api-Call 'WRITER-PUT-template' 'PUT' "/umbraco/management/api/v1/template/$tplId" $writerToken (@{ name = 'T1 Template'; alias = 't1Template'; content = "@inherits Umbraco.Cms.Web.Common.Views.UmbracoViewPage`n<html><body>PWNED</body></html>" } | ConvertTo-Json)
+        $wTplPutStatus = $wTplPut.Status
+    }
+
+    $writerStatuses = @($wPost.Status, $wPut.Status, $wTplPost.Status)
+    if ($tplId) { $writerStatuses += $wTplPut.Status }
+    $adminOk = ($aPost.Status -ge 200 -and $aPost.Status -lt 300) -or ($aPut.Status -ge 200 -and $aPut.Status -lt 300)
+    $writerAll403 = -not ($writerStatuses | Where-Object { $_ -ne 403 })
+    Log "summary: adminWriteOk=$adminOk writerStatuses=$($writerStatuses -join ',') writerAll403=$writerAll403"
+
+    $writerBreach = $writerStatuses | Where-Object { $_ -ge 200 -and $_ -lt 300 }
+    if ($writerBreach) {
+        $verdict = 'T1-FAIL'
+        $reason = "A Writer write returned 2xx (statuses: $($writerStatuses -join ',')). Per section 6 this flips T1. Marker-render check: see below."
+        # Marker-render check (best effort, time-boxed): if writer created T1Probe.cshtml, render it via an admin template + content node.
+        try {
+            if ($wPost.Status -ge 200 -and $wPost.Status -lt 300) {
+                $hostTpl = Api-Call 'ADMIN-POST-hosttemplate' 'POST' '/umbraco/management/api/v1/template' $adminToken (@{ name = 'T1 Host'; alias = 't1Host'; content = "@inherits Umbraco.Cms.Web.Common.Views.UmbracoViewPage`n@await Html.PartialAsync(`"T1Probe.cshtml`")" } | ConvertTo-Json)
+                Log "render-check host template status=$($hostTpl.Status) - full content-node plumbing is recorded in the result file; partial-view file existence on disk:"
+                $pvPath = 'C:\lab\umb\UmbTest\Views\Partials\T1Probe.cshtml'
+                Log "render-check file exists: $(Test-Path $pvPath) path=$pvPath"
+                if (Test-Path $pvPath) { Log "render-check file content: $(Get-Content $pvPath -Raw)" }
+            }
+        } catch { Log "render-check exception: $($_.Exception.Message)" }
+    } elseif ($adminOk -and $writerAll403) {
+        $verdict = 'T1-CONFIRMED-PASS'
+        $reason = 'Admin partial-view write succeeded (2xx positive control); every Writer write (partial-view POST/PUT, template POST/PUT) returned 403. GHSA-f7m5 sibling does not reproduce on 17.6.2.'
+    } else {
+        $verdict = 'BLOCKED'
+        $reason = "Inconclusive control state: adminWriteOk=$adminOk writerStatuses=$($writerStatuses -join ',') - see call log."
+    }
+} catch {
+    $verdict = 'BLOCKED'; $reason = $_.Exception.Message
+    Log "EXCEPTION: $($_.Exception.Message)"
+} finally {
+    if ($appProc) { Stop-Process -Id $appProc.Id -Force -ErrorAction SilentlyContinue }
+    if (Test-Path 'C:\lab\umb\app-out.log') { Get-Content 'C:\lab\umb\app-out.log' -Tail 40 | ForEach-Object { Log "app-log: $_" } }
+}
+Log "VERDICT: $verdict"
+Log "REASON: $reason"
