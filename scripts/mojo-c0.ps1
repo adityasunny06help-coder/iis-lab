@@ -227,6 +227,33 @@ try {
     if (-not $dbOk) { throw 'No SQL Server available on runner - setup cannot run' }
 
     # --- run setup flow ---
+    # mojoPortal setup is a WebForms page: capture its visible text and try one postback
+    try {
+        $sess = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+        $get = Invoke-WebRequest -Uri 'http://localhost:8081/Setup/Default.aspx' -WebSession $sess -UseBasicParsing -TimeoutSec 120
+        $html = $get.Content
+        $text = (($html -replace '<script[\s\S]*?</script>', ' ' -replace '<style[\s\S]*?</style>', ' ' -replace '<[^>]+>', ' ') -replace '\s+', ' ').Trim()
+        Log "setup page visible text (first 2000): $($text.Substring(0, [Math]::Min(2000, $text.Length)))"
+        $fields = @{}
+        foreach ($m in [regex]::Matches($html, '<input[^>]*type="hidden"[^>]*>')) {
+            $tag = $m.Value
+            $nm = [regex]::Match($tag, 'name="([^"]+)"').Groups[1].Value
+            $vl = [regex]::Match($tag, 'value="([^"]*)"').Groups[1].Value
+            if ($nm) { $fields[$nm] = $vl }
+        }
+        $btn = [regex]::Match($html, '<input[^>]*type="submit"[^>]*name="([^"]+)"')
+        if (-not $btn.Success) { $btn = [regex]::Match($html, '<button[^>]*name="([^"]+)"') }
+        $action = [regex]::Match($html, '<form[^>]*action="([^"]+)"').Groups[1].Value
+        if (-not $action) { $action = './Default.aspx' }
+        if ($btn.Success) {
+            $fields[$btn.Groups[1].Value] = 'x'
+            $postUrl = if ($action -match '^https?://') { $action } elseif ($action.StartsWith('./')) { 'http://localhost:8081/Setup/' + $action.Substring(2) } elseif ($action.StartsWith('/')) { "http://localhost:8081$action" } else { "http://localhost:8081/Setup/$action" }
+            $pr = Invoke-WebRequest -Uri $postUrl -Method Post -Body $fields -WebSession $sess -UseBasicParsing -TimeoutSec 600
+            $ptext = (($pr.Content -replace '<[^>]+>', ' ') -replace '\s+', ' ').Trim()
+            Log "setup postback status=$($pr.StatusCode) visible text (first 1500): $($ptext.Substring(0, [Math]::Min(1500, $ptext.Length)))"
+        } else { Log 'setup page: no submit button found for postback' }
+    } catch { Log "setup postback attempt failed: $($_.Exception.Message)" }
+
     $setupDone = $false
     for ($i = 1; $i -le 10; $i++) {
         $r = Http-Get 'http://localhost:8081/Setup/Default.aspx' 300
@@ -235,9 +262,9 @@ try {
         if ($r.Body -match 'Setup is complete|setup has completed|mojoPortal Setup.*[Cc]omplete|site is ready') { $setupDone = $true; break }
         Start-Sleep -Seconds 10
     }
-    $home = Http-Get 'http://localhost:8081/' 120
-    Log "home status=$($home.Status) err=$($home.Error) bodyLen=$($home.Body.Length)"
-    if ($home.Status -eq 200 -and $home.Body -notmatch '/Setup/') { $setupDone = $true }
+    $homeResp = Http-Get 'http://localhost:8081/' 120
+    Log "home status=$($homeResp.Status) err=$($homeResp.Error) bodyLen=$($homeResp.Body.Length)"
+    if ($homeResp.Status -eq 200 -and $homeResp.Body -notmatch '/Setup/') { $setupDone = $true }
     Log "setupDone=$setupDone"
 
     # --- post-setup config state ---
