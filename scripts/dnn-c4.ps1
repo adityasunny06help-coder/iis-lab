@@ -1,4 +1,4 @@
-# Phase 2 - DNN C4: install-path machineKey hygiene.
+﻿# Phase 2 - DNN C4: install-path machineKey hygiene.
 # Question: does a standard install of DNN Platform 10.4.1 end with a fresh machineKey,
 # and does the package ship a route that leaves the known public key live?
 # Config verification ONLY. No ViewState payloads are built or sent.
@@ -77,7 +77,7 @@ function Install-SqlExpress {
     New-Item -ItemType Directory -Force -Path 'C:\lab' | Out-Null
     if (-not (Test-Path $exe)) {
         $urls = @(
-            'https://download.microsoft.com/download/5/1/4/5145fe04-4eb9-4667-9ca2-5a9fa3006772/SQLEXPR_x64_ENU.exe',
+            'https://download.microsoft.com/download/3/8/d/38de7036-2433-4207-8eae-06e247e17b25/SQLEXPR_x64_ENU.exe',
             'https://download.microsoft.com/download/7/c/1/7c14e92e-bdcb-4f89-b7c5-48f0da24888f/SQLEXPR_x64_ENU.exe'
         )
         foreach ($u in $urls) {
@@ -119,9 +119,14 @@ function Setup-SqlDb($dbName) {
     $svcs = Get-Service 'MSSQL*' -ErrorAction SilentlyContinue
     foreach ($s in $svcs) { Log "service $($s.Name): $($s.Status)"; if ($s.Status -ne 'Running') { try { Start-Service $s.Name -ErrorAction Stop; Log "started $($s.Name)" } catch { Log "start FAILED $($s.Name): $($_.Exception.Message)" } } }
     Start-Sleep -Seconds 5
-    $q = "IF DB_ID('$dbName') IS NULL CREATE DATABASE [$dbName]; IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name='lab') CREATE LOGIN [lab] WITH PASSWORD='Lab!Pass2026', CHECK_POLICY=OFF; USE [$dbName]; IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name='lab') CREATE USER [lab] FOR LOGIN [lab]; ALTER ROLE db_owner ADD MEMBER [lab];"
-    $out = & $sqlcmd -E -S 'localhost\SQLEXPRESS' -Q $q -b 2>&1
-    Log "sql setup exit=$LASTEXITCODE out=$($out -join ' ')"
+    # split batches: a single batch with CREATE DATABASE + USE fails at parse time (Msg 911)
+    $q1 = "IF DB_ID('$dbName') IS NULL CREATE DATABASE [$dbName]; IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name='lab') CREATE LOGIN [lab] WITH PASSWORD='Lab!Pass2026', CHECK_POLICY=OFF;"
+    $out1 = & $sqlcmd -E -S 'localhost\SQLEXPRESS' -Q $q1 -b 2>&1
+    Log "sql setup (server-level) exit=$LASTEXITCODE out=$($out1 -join ' ')"
+    if ($LASTEXITCODE -ne 0) { return $false }
+    $q2 = "IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name='lab') CREATE USER [lab] FOR LOGIN [lab]; ALTER ROLE db_owner ADD MEMBER [lab];"
+    $out2 = & $sqlcmd -E -S 'localhost\SQLEXPRESS' -d $dbName -Q $q2 -b 2>&1
+    Log "sql setup (db-level) exit=$LASTEXITCODE out=$($out2 -join ' ')"
     return ($LASTEXITCODE -eq 0)
 }
 
