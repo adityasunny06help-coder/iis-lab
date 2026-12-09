@@ -303,12 +303,18 @@ con.close()
                 $respText = (& curl.exe -s -k -i -b $jar -c $jar $currentUrl) -join "`n"
                 $statusLine = ($respText -split "`n" | Select-Object -First 1)
                 ADebug "curl hop $hop GET $(Redact $currentUrl) -> $statusLine"
-                $c = Extract-Code $respText
-                if ($c) { $code = $c; ADebug "curl hop $hop code found (len $($code.Length))"; break }
-                $snip2 = Redact (($respText -replace '\s+', ' '))
-                ADebug "curl hop $hop response snippet: $($snip2.Substring(0, [Math]::Min(800, $snip2.Length)))"
                 $loc = $null
                 if ($respText -match '(?im)^Location:\s*(\S+)') { $loc = $Matches[1].Trim() }
+                if ($loc) { ADebug "curl hop $hop Location(redacted): $(Redact $loc)" }
+                $c = Extract-Code $respText
+                if ($c) {
+                    $code = $c
+                    $csha = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::ASCII.GetBytes($code))).Replace('-', '').ToLower().Substring(0, 16)
+                    ADebug "curl hop $hop code found (len $($code.Length), sha256[:16]=$csha, first6=$($code.Substring(0, [Math]::Min(6, $code.Length))))"
+                    break
+                }
+                $snip2 = Redact (($respText -replace '\s+', ' '))
+                ADebug "curl hop $hop response snippet: $($snip2.Substring(0, [Math]::Min(800, $snip2.Length)))"
                 if (-not $loc) { break }
                 if ($loc -notmatch '^https?://') { $loc = "$baseUrl$loc" }
                 $currentUrl = $loc
@@ -318,7 +324,27 @@ con.close()
             $tokJson = $null
             try { $tokJson = ($tokOut -join "`n") | ConvertFrom-Json } catch {}
             if ($tokJson -and $tokJson.access_token) { ADebug "curl token POST -> token obtained: True"; return $tokJson.access_token }
-            ADebug "curl token POST failed body: $(Redact (Snip ($tokOut -join ' ')))"
+            ADebug "curl token POST (attempt 1, --data-urlencode args) failed body: $(Redact (Snip ($tokOut -join ' ')))"
+            # Attempt 2: FRESH code + form body written to a file and sent with --data-binary @file
+            # (eliminates any PowerShell native-argument mangling of the code value)
+            ADebug "curl token POST attempt 2: fresh authorize + file body"
+            $verifier2 = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 64 | ForEach-Object { [char]$_ })
+            $challenge2 = [Convert]::ToBase64String($sha.ComputeHash([System.Text.Encoding]::ASCII.GetBytes($verifier2))).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+            $authUrl2 = "$baseUrl/umbraco/management/api/v1/security/back-office/authorize?client_id=umbraco-back-office&response_type=code&redirect_uri=$([uri]::EscapeDataString($redirect))&code_challenge=$challenge2&code_challenge_method=S256&state=t1lab2"
+            $resp2 = (& curl.exe -s -k -i -b $jar -c $jar $authUrl2) -join "`n"
+            $code2 = Extract-Code $resp2
+            if (-not $code2) { ADebug "attempt 2: no code from fresh authorize; snippet: $(Redact (Snip $resp2))"; return $null }
+            $c2sha = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::ASCII.GetBytes($code2))).Replace('-', '').ToLower().Substring(0, 16)
+            ADebug "attempt 2 code (len $($code2.Length), sha256[:16]=$c2sha, first6=$($code2.Substring(0, [Math]::Min(6, $code2.Length))))"
+            $formBody = "grant_type=authorization_code&client_id=umbraco-back-office&code=$([uri]::EscapeDataString($code2))&redirect_uri=$([uri]::EscapeDataString($redirect))&code_verifier=$([uri]::EscapeDataString($verifier2))"
+            $formFile = Join-Path $env:TEMP ("umb-form-" + [guid]::NewGuid().ToString('N') + ".txt")
+            [IO.File]::WriteAllText($formFile, $formBody, (New-Object System.Text.UTF8Encoding($false)))
+            $tokOut2 = & curl.exe -s -k -H "Content-Type: application/x-www-form-urlencoded" --data-binary "@$formFile" "$baseUrl/umbraco/management/api/v1/security/back-office/token"
+            Remove-Item $formFile -Force -ErrorAction SilentlyContinue
+            $tokJson2 = $null
+            try { $tokJson2 = ($tokOut2 -join "`n") | ConvertFrom-Json } catch {}
+            if ($tokJson2 -and $tokJson2.access_token) { ADebug "curl token POST (attempt 2, file body) -> token obtained: True"; return $tokJson2.access_token }
+            ADebug "curl token POST (attempt 2, file body) failed body: $(Redact (Snip ($tokOut2 -join ' ')))"
             return $null
         } catch {
             ADebug "curl flow EXCEPTION for $user on $baseUrl : $($_.Exception.Message)"
