@@ -71,7 +71,7 @@ try {
 
     function Start-App {
         $env:ASPNETCORE_ENVIRONMENT = 'Development'
-        $env:ASPNETCORE_URLS = $Base
+        if (-not $env:ASPNETCORE_URLS) { $env:ASPNETCORE_URLS = $Base }
         $p = Start-Process -FilePath 'dotnet' -ArgumentList 'C:\lab\umb\UmbTest\bin\Debug\net10.0\UmbTest.dll' -WorkingDirectory 'C:\lab\umb\UmbTest' -PassThru -RedirectStandardOutput 'C:\lab\umb\app-out.log' -RedirectStandardError 'C:\lab\umb\app-err.log'
         return $p
     }
@@ -145,6 +145,10 @@ con.close()
     if (($pyOut -join ' ') -notmatch 'WRITER') { throw 'writer insert did not confirm' }
 
     # --- second boot: auth checks + OAuth + API calls ---
+    # also offer HTTPS (dev cert) - the backoffice OAuth flow may require it; http stays as fallback
+    $devCertOk = $false
+    try { $dc = dotnet dev-certs https 2>&1; if ($LASTEXITCODE -eq 0) { $devCertOk = $true }; Log "dev-certs https ok=$devCertOk" } catch { Log "dev-certs exception: $($_.Exception.Message)" }
+    if ($devCertOk) { $env:ASPNETCORE_URLS = "$Base;https://127.0.0.1:44383"; Log "second boot URLs: $($env:ASPNETCORE_URLS)" }
     $appProc = Start-App
     Log "app restarted pid=$($appProc.Id)"
     if (-not (Wait-Login 30)) { throw 'Admin login failed after restart' }
@@ -276,10 +280,58 @@ con.close()
         return $tok
     }
 
+    function Get-TokenCurl($baseUrl, $user, $pass) {
+        # curl.exe-based flow: full header+body capture (PS 5.1 Invoke-WebRequest hides error bodies).
+        # Evidence from run 48277438412: IWR session held no cookies and authorize answered 400 with an unreadable body.
+        ADebug "=== curl token flow for $user on $baseUrl ==="
+        $jar = Join-Path $env:TEMP ("umb-cookies-" + [guid]::NewGuid().ToString('N') + ".txt")
+        $loginBody = Join-Path $env:TEMP ("umb-login-" + [guid]::NewGuid().ToString('N') + ".json")
+        $json = @{ username = $user; password = $pass } | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText($loginBody, $json, (New-Object System.Text.UTF8Encoding($false)))
+        try {
+            $loginOut = & curl.exe -s -k -c $jar -o NUL -w "%{http_code}" -H "Content-Type: application/json" --data-binary "@$loginBody" "$baseUrl/umbraco/management/api/v1/security/back-office/login"
+            ADebug "curl login POST $user -> status=$loginOut"
+            if ($loginOut -ne '200') { return $null }
+            $verifier = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 64 | ForEach-Object { [char]$_ })
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $challenge = [Convert]::ToBase64String($sha.ComputeHash([System.Text.Encoding]::ASCII.GetBytes($verifier))).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+            $redirect = "$baseUrl/umbraco/oauth_complete"
+            $authUrl = "$baseUrl/umbraco/management/api/v1/security/back-office/authorize?client_id=umbraco-back-office&response_type=code&redirect_uri=$([uri]::EscapeDataString($redirect))&code_challenge=$challenge&code_challenge_method=S256&state=t1lab"
+            $code = $null
+            $currentUrl = $authUrl
+            for ($hop = 1; $hop -le 8 -and -not $code; $hop++) {
+                $respText = (& curl.exe -s -k -i -b $jar -c $jar $currentUrl) -join "`n"
+                $statusLine = ($respText -split "`n" | Select-Object -First 1)
+                ADebug "curl hop $hop GET $(Redact $currentUrl) -> $statusLine"
+                $c = Extract-Code $respText
+                if ($c) { $code = $c; ADebug "curl hop $hop code found (len $($code.Length))"; break }
+                $snip2 = Redact (($respText -replace '\s+', ' '))
+                ADebug "curl hop $hop response snippet: $($snip2.Substring(0, [Math]::Min(800, $snip2.Length)))"
+                $loc = $null
+                if ($respText -match '(?im)^Location:\s*(\S+)') { $loc = $Matches[1].Trim() }
+                if (-not $loc) { break }
+                if ($loc -notmatch '^https?://') { $loc = "$baseUrl$loc" }
+                $currentUrl = $loc
+            }
+            if (-not $code) { ADebug "curl flow: no code for $user on $baseUrl"; return $null }
+            $tokOut = & curl.exe -s -k --data-urlencode "grant_type=authorization_code" --data-urlencode "client_id=umbraco-back-office" --data-urlencode "code=$code" --data-urlencode "redirect_uri=$redirect" --data-urlencode "code_verifier=$verifier" "$baseUrl/umbraco/management/api/v1/security/back-office/token"
+            $tokJson = $null
+            try { $tokJson = ($tokOut -join "`n") | ConvertFrom-Json } catch {}
+            if ($tokJson -and $tokJson.access_token) { ADebug "curl token POST -> token obtained: True"; return $tokJson.access_token }
+            ADebug "curl token POST failed body: $(Redact (Snip ($tokOut -join ' ')))"
+            return $null
+        } catch {
+            ADebug "curl flow EXCEPTION for $user on $baseUrl : $($_.Exception.Message)"
+            return $null
+        } finally {
+            Remove-Item $jar, $loginBody -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     function Api-Call($label, $method, $path, $token, $jsonBody) {
         $headers = @{ Authorization = "Bearer $token" }
         try {
-            $params = @{ Uri = "$Base$path"; Method = $method; Headers = $headers; UseBasicParsing = $true; TimeoutSec = 60 }
+            $params = @{ Uri = "$ApiBase$path"; Method = $method; Headers = $headers; UseBasicParsing = $true; TimeoutSec = 60 }
             if ($jsonBody) { $params.Body = $jsonBody; $params.ContentType = 'application/json' }
             $r = Invoke-WebRequest @params
             $loc = $r.Headers['Location']
@@ -296,8 +348,22 @@ con.close()
         }
     }
 
-    $adminToken = Get-Token $AdminEmail $AdminPass
-    $writerToken = Get-Token $WriterEmail $WriterPass
+    try { ADebug "curl version: $((& curl.exe --version | Select-Object -First 1))" } catch { ADebug "curl.exe not available: $($_.Exception.Message)" }
+    $ApiBase = $Base
+    $adminToken = $null
+    try { $adminToken = Get-Token $AdminEmail $AdminPass } catch { ADebug "IWR token flow failed for admin: $($_.Exception.Message)" }
+    if (-not $adminToken) {
+        foreach ($cand in @($Base, 'https://127.0.0.1:44383')) {
+            $t = Get-TokenCurl $cand $AdminEmail $AdminPass
+            if ($t) { $adminToken = $t; $ApiBase = $cand; break }
+        }
+    }
+    if (-not $adminToken) { throw 'no bearer token obtained via IWR or curl flows on http/https (see out/auth-debug.txt)' }
+    Log "token base: $ApiBase"
+    $writerToken = $null
+    if ($ApiBase -eq $Base) { try { $writerToken = Get-Token $WriterEmail $WriterPass } catch { ADebug "IWR token flow failed for writer: $($_.Exception.Message)" } }
+    if (-not $writerToken) { $writerToken = Get-TokenCurl $ApiBase $WriterEmail $WriterPass }
+    if (-not $writerToken) { throw "writer token failed on $ApiBase (see out/auth-debug.txt)" }
 
     # Admin positive controls
     $aPost = Api-Call 'ADMIN-POST-partialview' 'POST' '/umbraco/management/api/v1/partial-view' $adminToken (@{ name = 'T1AdminProbe.cshtml'; content = '@(40+2)' } | ConvertTo-Json)
