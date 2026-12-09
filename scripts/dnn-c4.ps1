@@ -199,8 +199,13 @@ try {
     Set-ItemProperty 'IIS:\AppPools\dnnLabPool' -Name managedRuntimeVersion -Value 'v4.0'
     Set-ItemProperty 'IIS:\AppPools\dnnLabPool' -Name managedPipelineMode -Value 'Integrated'
     New-Website -Name 'dnnLab' -Port 8082 -PhysicalPath $siteDir -ApplicationPool 'dnnLabPool' | Out-Null
-    icacls $siteDir /grant "IIS AppPools\dnnLabPool:(OI)(CI)M" /T /Q | Out-Null
-    icacls $siteDir /grant "NETWORK SERVICE:(OI)(CI)M" /T /Q | Out-Null
+    $acl1 = icacls $siteDir /grant "IIS AppPool\dnnLabPool:(OI)(CI)M" /T /C 2>&1 | Select-Object -Last 1
+    Log "icacls pool-identity grant: $acl1"
+    $acl2 = icacls $siteDir /grant 'NETWORK SERVICE:(OI)(CI)M' 'IIS_IUSRS:(OI)(CI)M' /T /C 2>&1 | Select-Object -Last 1
+    Log "icacls service/IIS_IUSRS grant: $acl2"
+    attrib -R "$siteDir\*" /S 2>$null | Out-Null
+    $scAcl = icacls (Join-Path $siteDir 'Serilog.config') 2>&1
+    Log "Serilog.config ACL: $($scAcl -join ' | ')"
     Start-Website -Name 'dnnLab'
     Log 'IIS site dnnLab on :8082 started'
 
