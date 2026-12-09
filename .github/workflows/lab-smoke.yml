@@ -1,0 +1,96 @@
+name: lab-smoke
+
+on:
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    steps:
+      - name: Fingerprint environment
+        shell: powershell
+        run: |
+          $out = @()
+          $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          $out += "ProductName: $($cv.ProductName)"
+          $out += "DisplayVersion: $($cv.DisplayVersion)"
+          $out += "CurrentBuild: $($cv.CurrentBuild).$($cv.UBR)"
+          $rel = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full').Release
+          $out += "NETFrameworkRelease: $rel"
+          $dll = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Web.dll'
+          if (Test-Path $dll) {
+            $out += "SystemWebDllFileVersion: $((Get-Item $dll).VersionInfo.FileVersion)"
+          } else {
+            $out += "SystemWebDllFileVersion: NOT FOUND"
+          }
+          $out += "WhoAmI: $(whoami)"
+          $out += "PSVersion: $($PSVersionTable.PSVersion.ToString())"
+          $out | Out-File -Encoding utf8 fingerprint.txt
+          Get-Content fingerprint.txt
+
+      - name: Enable IIS and classic ASP.NET
+        shell: powershell
+        run: |
+          $features = @(
+            'IIS-WebServerRole',
+            'IIS-WebServer',
+            'IIS-CommonHttpFeatures',
+            'IIS-StaticContent',
+            'IIS-DefaultDocument',
+            'IIS-HttpErrors',
+            'IIS-RequestFiltering',
+            'IIS-NetFxExtensibility45',
+            'IIS-ISAPIExtensions',
+            'IIS-ISAPIFilter',
+            'IIS-ASPNET45',
+            'IIS-ApplicationDevelopment',
+            'IIS-Security',
+            'IIS-WindowsAuthentication'
+          )
+          foreach ($f in $features) {
+            try {
+              Enable-WindowsOptionalFeature -Online -FeatureName $f -All -NoRestart -ErrorAction Stop | Out-Null
+              Write-Host "enabled: $f"
+            } catch {
+              Write-Host "FAILED ${f}: $($_.Exception.Message)"
+            }
+          }
+          $svc = Get-Service W3SVC -ErrorAction SilentlyContinue
+          if ($null -eq $svc) { Write-Host 'W3SVC: MISSING'; exit 1 }
+          if ($svc.Status -ne 'Running') { Start-Service W3SVC }
+          $svc = Get-Service W3SVC
+          Write-Host "W3SVC status: $($svc.Status)"
+
+      - name: Smoke page over HTTP
+        shell: powershell
+        run: |
+          $aspx = @'
+          <%@ Page Language="C#" %>
+          <script runat="server">
+          protected void Page_Load(object sender, EventArgs e) {
+              lbl.Text = "Machine: " + System.Environment.MachineName + " | Identity: " + System.Security.Principal.WindowsIdentity.GetCurrent().Name;
+          }
+          </script>
+          <html><body><form runat="server"><asp:Label ID="lbl" runat="server" /></form></body></html>
+          '@
+          $aspx | Out-File -Encoding ascii C:\inetpub\wwwroot\smoke.aspx
+          Start-Sleep -Seconds 3
+          try {
+            $r = Invoke-WebRequest -Uri http://localhost/smoke.aspx -UseBasicParsing -TimeoutSec 60
+            "Status: $($r.StatusCode)" | Out-File -Encoding utf8 smoke-result.txt
+            $r.Content | Out-File -Encoding utf8 -Append smoke-result.txt
+          } catch {
+            "ERROR: $($_.Exception.Message)" | Out-File -Encoding utf8 smoke-result.txt
+            if ($_.Exception.Response) {
+              "HTTP status: $([int]$_.Exception.Response.StatusCode)" | Out-File -Encoding utf8 -Append smoke-result.txt
+            }
+          }
+          Get-Content smoke-result.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab-smoke
+          path: |
+            fingerprint.txt
+            smoke-result.txt
