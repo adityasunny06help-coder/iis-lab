@@ -204,6 +204,37 @@ try {
     Start-Website -Name 'dnnLab'
     Log 'IIS site dnnLab on :8082 started'
 
+    # --- diagnostics: raw HTTP via curl (PS 5.1 hides 500 bodies), event log, DNN app logs ---
+    $diagFile = Join-Path $OutDir 'dnn-diag.txt'
+    function Diag($m) { Add-Content -Path $diagFile -Value $m -Encoding utf8; Log "diag: $m" }
+    '<html><body>static-ok</body></html>' | Out-File (Join-Path $siteDir 'lab-static.html') -Encoding ascii
+    $dv = (& curl.exe -s -i 'http://localhost:8082/lab-static.html') -join "`n"
+    $dvFlat = ($dv -replace '\s+', ' ')
+    Diag "static file response (first 400 chars): $($dvFlat.Substring(0, [Math]::Min(400, $dvFlat.Length)))"
+    $smokeAspx = '<%@ Page Language="C#" %><% Response.Write("aspx-ok " + System.Security.Principal.WindowsIdentity.GetCurrent().Name); %>'
+    $smokeAspx | Out-File (Join-Path $siteDir 'lab-smoke.aspx') -Encoding ascii
+    $dvA = (& curl.exe -s -i 'http://localhost:8082/lab-smoke.aspx') -join "`n"
+    $dvAFlat = ($dvA -replace '\s+', ' ')
+    Diag "trivial aspx response (first 600 chars): $($dvAFlat.Substring(0, [Math]::Min(600, $dvAFlat.Length)))"
+    $dv2 = (& curl.exe -s -i 'http://localhost:8082/Install/Install.aspx') -join "`n"
+    $dv2 | Out-File (Join-Path $OutDir 'dnn-install-response.txt') -Encoding utf8
+    $dv2Flat = ($dv2 -replace '\s+', ' ')
+    Diag "Install.aspx response (first 1500 chars): $($dv2Flat.Substring(0, [Math]::Min(1500, $dv2Flat.Length)))"
+    try {
+        $evs = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddMinutes(-45) } -ErrorAction Stop | Where-Object { $_.ProviderName -match 'ASP\.NET|IIS|\.NET Runtime' } | Select-Object -First 10
+        foreach ($e in $evs) {
+            $em = ($e.Message -replace '\s+', ' ')
+            Diag "event $($e.TimeCreated) $($e.ProviderName) id=$($e.Id): $($em.Substring(0, [Math]::Min(500, $em.Length)))"
+        }
+        if (-not $evs) { Diag 'no ASP.NET/IIS events in Application log (last 45 min)' }
+    } catch { Diag "event log read failed: $($_.Exception.Message)" }
+    $logFiles = Get-ChildItem $siteDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'Install|Logs' -and $_.Extension -match 'resources|log' } | Select-Object -First 10
+    foreach ($lf in $logFiles) {
+        Diag "app log file: $($lf.FullName)"
+        try { Get-Content $lf.FullName -Tail 25 | ForEach-Object { Diag "  log: $_" } } catch { Diag "  log read failed: $($_.Exception.Message)" }
+    }
+    if (-not $logFiles) { Diag 'no DNN Install/Logs files found under site dir' }
+
     # --- unattended install: wizard page + executeinstall trigger (InstallWizard.aspx.cs OnLoad) ---
     $sess = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     function Req($url, $method, $body, $timeout) {
