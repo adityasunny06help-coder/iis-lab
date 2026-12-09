@@ -1,0 +1,58 @@
+name: lab-run
+
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: 'Script file name under scripts/ (e.g. nemesiis-repro.ps1)'
+        required: true
+        type: string
+
+jobs:
+  run:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fingerprint environment
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          $out = @()
+          $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          $out += "ProductName: $($cv.ProductName)"
+          $out += "DisplayVersion: $($cv.DisplayVersion)"
+          $out += "CurrentBuild: $($cv.CurrentBuild).$($cv.UBR)"
+          $rel = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full').Release
+          $out += "NETFrameworkRelease: $rel"
+          $dll = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Web.dll'
+          if (Test-Path $dll) {
+            $out += "SystemWebDllFileVersion: $((Get-Item $dll).VersionInfo.FileVersion)"
+          } else {
+            $out += "SystemWebDllFileVersion: NOT FOUND"
+          }
+          $out += "WhoAmI: $(whoami)"
+          $out | Out-File -Encoding utf8 out\fingerprint.txt
+          Get-Content out\fingerprint.txt
+
+      - name: Run lab script
+        shell: powershell
+        env:
+          SCRIPT_NAME: ${{ inputs.script }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $scriptPath = Join-Path 'scripts' $env:SCRIPT_NAME
+          if (-not (Test-Path $scriptPath)) {
+            Write-Host "SCRIPT NOT FOUND: $scriptPath"
+            exit 1
+          }
+          & powershell -NoProfile -ExecutionPolicy Bypass -File $scriptPath *>&1 | Tee-Object -FilePath out\run-log.txt
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab-out-${{ github.run_id }}
+          path: out/
+          if-no-files-found: warn
