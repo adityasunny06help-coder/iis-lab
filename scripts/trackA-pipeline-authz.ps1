@@ -66,7 +66,11 @@ try {
   Set-Content (Join-Path $Root 'protected\secret.aspx') "<%@ Page Language=`"C#`" %><% Response.Write(`"$Secret path=`"+Request.Path+`" file=`"+Request.FilePath); %>" -Encoding ascii
   Set-Content (Join-Path $Root 'protected\secret.ashx') "<%@ WebHandler Language=`"C#`" Class=`"TrackASecret`" %>`nusing System.Web; public class TrackASecret : IHttpHandler { public bool IsReusable{get{return true;}} public void ProcessRequest(HttpContext c){ c.Response.Write(`"$Secret-ASHX`"); } }" -Encoding ascii
   Set-Content (Join-Path $Root 'protected\secret.txt') $Secret -Encoding ascii
-  if(-not (Get-WebAppPoolState -Name 'trackA-pool' -ErrorAction SilentlyContinue)){ New-WebAppPool -Name 'trackA-pool' | Out-Null }
+  if(Get-ChildItem IIS:\AppPools | Where-Object { $_.Name -eq 'trackA-pool' }){ Remove-WebAppPool -Name 'trackA-pool' }
+  New-WebAppPool -Name 'trackA-pool' | Out-Null
+  Set-ItemProperty 'IIS:\AppPools\trackA-pool' -Name managedRuntimeVersion -Value 'v4.0'
+  Set-ItemProperty 'IIS:\AppPools\trackA-pool' -Name managedPipelineMode -Value 'Integrated'
+  Log "app pool trackA-pool exists: $([bool](Get-ChildItem IIS:\AppPools | Where-Object { $_.Name -eq 'trackA-pool' }))" 
   New-Website -Name 'trackA-authz' -Port $Port -PhysicalPath $Root -ApplicationPool 'trackA-pool' | Out-Null
   Start-Website -Name 'trackA-authz'; Start-Sleep -Seconds 3
   # controls first

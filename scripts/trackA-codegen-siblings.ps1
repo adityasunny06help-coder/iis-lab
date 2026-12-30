@@ -68,7 +68,11 @@ public class TrackASvc : ITrackASvc { public string Ping(){ return "OK-SVC-$Mark
 </script>
 "@
   Set-Content (Join-Path $Root "svc$Marker.svc") $svc -Encoding ascii
-  if(-not (Get-WebAppPoolState -Name 'trackA-pool' -ErrorAction SilentlyContinue)){ New-WebAppPool -Name 'trackA-pool' | Out-Null }
+  if(Get-ChildItem IIS:\AppPools | Where-Object { $_.Name -eq 'trackA-pool' }){ Remove-WebAppPool -Name 'trackA-pool' }
+  New-WebAppPool -Name 'trackA-pool' | Out-Null
+  Set-ItemProperty 'IIS:\AppPools\trackA-pool' -Name managedRuntimeVersion -Value 'v4.0'
+  Set-ItemProperty 'IIS:\AppPools\trackA-pool' -Name managedPipelineMode -Value 'Integrated'
+  Log "app pool trackA-pool exists: $([bool](Get-ChildItem IIS:\AppPools | Where-Object { $_.Name -eq 'trackA-pool' }))" 
   New-Website -Name 'trackA-codegen' -Port $Port -PhysicalPath $Root -ApplicationPool 'trackA-pool' | Out-Null
   Start-Website -Name 'trackA-codegen'; Start-Sleep -Seconds 3
   $start = Get-Date
