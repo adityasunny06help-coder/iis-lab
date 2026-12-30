@@ -219,7 +219,7 @@ try {
     Set-ItemProperty 'IIS:\AppPools\mojoLabPool' -Name managedRuntimeVersion -Value 'v4.0'
     Set-ItemProperty 'IIS:\AppPools\mojoLabPool' -Name managedPipelineMode -Value 'Integrated'
     New-Website -Name 'mojoLab' -Port 8081 -PhysicalPath $siteDir -ApplicationPool 'mojoLabPool' | Out-Null
-    icacls $siteDir /grant "IIS AppPools\mojoLabPool:(OI)(CI)M" /T /Q | Out-Null
+    icacls $siteDir /grant "IIS AppPool\mojoLabPool:(OI)(CI)M" /T /Q | Out-Null
     icacls $siteDir /grant "IUSR:(OI)(CI)M" /T /Q | Out-Null
     Start-Website -Name 'mojoLab'
     Log 'IIS site mojoLab on :8081 started'
