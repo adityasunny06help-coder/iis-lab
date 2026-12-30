@@ -86,6 +86,7 @@ public class TrackASvc : ITrackASvc { public string Ping(){ return "OK-SVC-$Mark
     "/nonexistent$NegMarker.aspx"
   )
   foreach($p in $probes){ $r = Raw-Get $p; $hit = if($r.Body -match 'OK-(CS|VB|ASHX|ASMX|SVC)'){$Matches[0]}else{'none'}
+    if($p -match 'svc' -and $r.Status -ne '200'){ $flat=($r.Body -replace '\s+',' '); Log "SVC-DIAG $p first900: $($flat.Substring(0,[Math]::Min(900,$flat.Length)))" }
     Log ("PROBE {0} -> HTTP {1} markerHit={2} len={3}" -f $p,$r.Status,$hit,$r.Body.Length) }
   Start-Sleep -Seconds 2
   # inspect generated source: marker inside quoted pragma/literal vs outside
@@ -94,9 +95,9 @@ public class TrackASvc : ITrackASvc { public string Ping(){ return "OK-SVC-$Mark
   foreach($d in $genDirs){ if(-not (Test-Path $d)){ continue }
     Get-ChildItem $d -Recurse -Include *.cs,*.vb -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $start.AddMinutes(-2) } | ForEach-Object {
       $files++; foreach($line in (Get-Content $_.FullName -ErrorAction SilentlyContinue)){
-        if($line -match [regex]::Escape($Marker)){
+        if($line -cmatch [regex]::Escape($Marker)){
           # inside = marker within a quoted string on a pragma line or string-literal line
-          if($line -match '^\s*(#line|#ExternalSource)' -and $line -match ('"[^"]*' + [regex]::Escape($Marker) + '[^"]*"')){ $inside++ }
+          Log "PRAGMA-LINE $($_.Name): $($line.Trim())"; if($line -match '^\s*(#line|#ExternalSource)' -and $line -match ('"[^"]*' + [regex]::Escape($Marker) + '[^"]*"')){ $inside++ }
           elseif($line -match ('"[^"]*' + [regex]::Escape($Marker) + '[^"]*"')){ $inside++ }
           else { $outside++; Log "OUTSIDE-LITERAL candidate in $($_.FullName): $($line.Trim())" }
         }

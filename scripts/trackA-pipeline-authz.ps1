@@ -28,7 +28,7 @@ function Raw-Get($path){
   } catch { return @{Status='EXC'; Body=$_.Exception.Message; Location=''} }
 }
 try {
-  Log '=== TrackA pipeline authz differential (patched-build variant sweep) ==='
+  Log '=== TrackA pipeline authz differential runAllManagedModulesForAllRequests=true (patched-build variant sweep) ==='
   $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
   Log "OS build: $($cv.CurrentBuild).$($cv.UBR) (CVE-2026-105519 fixed Server2025 = 26100.34034)"
   $dll='C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Web.dll'
@@ -49,7 +49,7 @@ try {
 <compilation debug="true" targetFramework="4.8" /><httpRuntime targetFramework="4.8" />
 <authentication mode="Forms"><forms loginUrl="~/public/login.aspx" /></authentication>
 <authorization><deny users="?" /></authorization>
-</system.web></configuration>
+</system.web><system.webServer><modules runAllManagedModulesForAllRequests="true" /></system.webServer></configuration>
 "@ -Encoding ascii
   Set-Content (Join-Path $Root 'public\web.config') @"
 <?xml version="1.0"?><configuration><system.web>
