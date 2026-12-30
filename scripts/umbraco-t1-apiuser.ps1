@@ -151,7 +151,7 @@ public sealed class T1SeedHandler : INotificationAsyncHandler<UmbracoApplication
         try
         {
             var path = Path.Combine(Directory.GetCurrentDirectory(), "t1-seed-status.txt");
-            File.AppendAllText(path, $"{DateTime.UtcNow:HH:mm:ss} {line}{Environment.NewLine}");
+            System.IO.File.AppendAllText(path, $"{DateTime.UtcNow:HH:mm:ss} {line}{Environment.NewLine}");
         }
         catch
         {
