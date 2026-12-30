@@ -41,20 +41,19 @@ function Hash12($s){
 # Raw request with explicit Cookie header; returns status/body/set-cookie map (values hashed by caller)
 function Req($path,$cookieHeader){
   try {
-    $p=@{Uri="$Base$path";UseBasicParsing=$true;TimeoutSec=15;MaximumRedirection=0}
-    if($cookieHeader){ $p.Headers=@{Cookie=$cookieHeader} }
-    $r=Invoke-WebRequest @p -ErrorAction Stop
-    return @{Status=[int]$r.StatusCode; Body=$r.Content; Headers=$r.Headers}
-  } catch {
-    $resp=$_.Exception.Response
-    if($resp){
-      $body=''
-      try { $sr=New-Object IO.StreamReader($resp.GetResponseStream()); $body=$sr.ReadToEnd() } catch {}
-      $hdrs=@{}; foreach($k in $resp.Headers.AllKeys){ $hdrs[$k]=$resp.Headers[$k] }
-      return @{Status=[int]$resp.StatusCode; Body=$body; Headers=$hdrs}
+    $args=@('-s','-i','--max-time','20',"$Base$path")
+    if($cookieHeader){ $args=@('-s','-i','--max-time','20','-H',"Cookie: $cookieHeader","$Base$path") }
+    $raw=(& curl.exe @args) -join "`n"
+    $parts=$raw -split "`r?`n`r?`n",2
+    $head=$parts[0]; $body=if($parts.Count -gt 1){$parts[1]}else{''}
+    $status=0; if($head -match 'HTTP/[0-9.]+ (\d+)'){ $status=[int]$Matches[1] }
+    $hdrs=@{}
+    foreach($line in ($head -split "`r?`n")){
+      if($line -match '^([^:]+):\s*(.*)$'){ $k=$Matches[1]; $v=$Matches[2]
+        if($hdrs.ContainsKey($k)){ $hdrs[$k]=$hdrs[$k]+", "+$v } else { $hdrs[$k]=$v } }
     }
-    return @{Status='EXC'; Body=$_.Exception.Message; Headers=@{}}
-  }
+    return @{Status=$status; Body=$body; Headers=$hdrs}
+  } catch { return @{Status='EXC'; Body=$_.Exception.Message; Headers=@{}} }
 }
 function Get-CookieVal($resp,$name){
   $sc=$resp.Headers['Set-Cookie']; if(-not $sc){ return $null }

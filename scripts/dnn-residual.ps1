@@ -1,4 +1,4 @@
-﻿# DNN residual (non-wizard) route test
+# DNN residual (non-wizard) route test
 # Question: fresh shipped web.config + pre-built DB, installer untouched - public machineKey live?
 # and does the package ship a route that leaves the known public key live?
 # Config verification ONLY. No ViewState payloads are built or sent.
@@ -250,9 +250,13 @@ try {
     $cfgBText = Get-Content $cfgB -Raw
     $auB = ''; if ($cfgBText -match '<add key="AutoUpgrade" value="([^"]*)"') { $auB = $Matches[1] }
     Log "B BASELINE shipped key valPrefix=$($baseB.ValPrefix) valIsKnownPublic=$($baseB.ValIsKnownPublic) AutoUpgrade(shipped)=$auB"
-    Start-DnnSite 'dnnB' 'dnnBPool' 8083 'C:\inetpub\dnnB'
-    $servedB = Poll-Home 8083 'B' 12
-    $loginB = Req2 'http://localhost:8083/Login' 120
+    Start-DnnSite 'dnnB' 'dnnBPool' 8082 'C:\inetpub\dnnB'
+    $servedB = Poll-Home 8082 'B' 12
+    $loginB = Req2 'http://localhost:8082/Login' 120
+    $diagB = (& curl.exe -s -i 'http://localhost:8082/') -join ' '
+    Log "B diag curl home first 1200: $($diagB.Substring(0,[Math]::Min(1200,$diagB.Length)))"
+    try { Get-WinEvent -FilterHashtable @{LogName='Application';StartTime=(Get-Date).AddMinutes(-20)} -ErrorAction Stop | Where-Object {$_.ProviderName -match 'ASP.NET|IIS|.NET Runtime'} | Select-Object -First 5 | ForEach-Object { $em=($_.Message -replace '\s+',' '); Log "B event $($_.ProviderName) id=$($_.Id): $($em.Substring(0,[Math]::Min(600,$em.Length)))" } } catch { Log "B event log: $($_.Exception.Message)" }
+    Get-ChildItem 'C:\inetpub\dnnB' -Recurse -File -ErrorAction SilentlyContinue | Where-Object {$_.FullName -match 'Logs' -and $_.Extension -match 'resources|log'} | Select-Object -First 5 | ForEach-Object { Log "B logfile $($_.FullName)"; try{ Get-Content $_.FullName -Tail 15 | ForEach-Object { Log "  B log: $_" } }catch{} }
     Log "B /Login status=$($loginB.Status) len=$($loginB.Body.Length)"
     Start-Sleep -Seconds 5
     $postB = Get-MachineKeyInfo $cfgB
@@ -287,8 +291,33 @@ try {
             $reason = 'B (AutoUpgrade as shipped) regenerated the key; C (AutoUpgrade=false) did not serve a working site, so no working residual route demonstrated.'
         }
     } elseif (-not $servedB) {
-        $verdict = 'BLOCKED'
-        $reason = 'Phase B fresh-config + pre-built-DB site did not serve HTTP 200 home (see polls); residual route neither confirmed nor dead. Key state after requests logged above.'
+        Log 'B did not serve - trying B2: fresh package + generated state (App_Data, Portals, config) copied from A, shipped web.config kept, same port'
+        try { Stop-Website -Name 'dnnB'; Stop-WebAppPool -Name 'dnnBPool' } catch {}
+        Start-Sleep -Seconds 5
+        $cfgB2 = Deploy-DnnCopy 'C:\inetpub\dnnB2' $zipPath $conn $null
+        foreach ($sub in 'App_Data','Portals','config') {
+            $src = Join-Path 'C:\inetpub\dnnA' $sub; $dst = Join-Path 'C:\inetpub\dnnB2' $sub
+            if (Test-Path $src) { Copy-Item $src $dst -Recurse -Force -ErrorAction SilentlyContinue; Log "B2 copied generated $sub from A" }
+        }
+        # re-assert shipped web.config (Deploy already wrote it; copies above must not overwrite it)
+        $baseB2 = Get-MachineKeyInfo $cfgB2
+        Log "B2 BASELINE shipped key valPrefix=$($baseB2.ValPrefix) valIsKnownPublic=$($baseB2.ValIsKnownPublic)"
+        Start-DnnSite 'dnnB2' 'dnnB2Pool' 8082 'C:\inetpub\dnnB2'
+        $servedB2 = Poll-Home 8082 'B2' 12
+        Start-Sleep -Seconds 5
+        $postB2 = Get-MachineKeyInfo $cfgB2
+        Log "B2 POST-REQUEST key valPrefix=$($postB2.ValPrefix) valIsKnownPublic=$($postB2.ValIsKnownPublic) decIsKnownPublic=$($postB2.DecIsKnownPublic) unchangedVsShipped=$($postB2.ValSha -eq $baseB2.ValSha)"
+        Log "B2 served=$servedB2"
+        if ($servedB2 -and $postB2.ValIsKnownPublic -and $postB2.DecIsKnownPublic) {
+            $verdict = 'RESIDUAL-CONFIRMED-GENERATED-STATE'
+            $reason = 'Pure fresh-package + pre-built DB (B, same port/alias) did not serve, but fresh package + generated state copied from a completed install + shipped web.config (B2, installer never touched on B2) serves HTTP 200 with the publicly known shipped machineKey live. Migration/restore route that re-deploys package files with only conn-string edited keeps the public key.'
+        } elseif ($servedB2) {
+            $verdict = 'RESIDUAL-DEAD'
+            $reason = 'B2 served but regenerated the machineKey; B did not serve. No working residual route demonstrated on this version.'
+        } else {
+            $verdict = 'BLOCKED'
+            $reason = 'Neither B (fresh package + pre-built DB, same port) nor B2 (+ generated state from A) served HTTP 200 home; residual route neither confirmed nor dead. Diagnostics logged above.'
+        }
     }
 } catch {
     $verdict = 'BLOCKED'; $reason = $_.Exception.Message
