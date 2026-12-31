@@ -272,7 +272,7 @@ function Cookie-Names($session) {
         return (($cookies | ForEach-Object { $_.Name }) -join ',')
     } catch { return '(unreadable)' }
 }
-function Login-User($username, $password) {
+function Login-User($username, $password, $newPassword) {
     # DNN default authentication: ctl=Login host control
     # (DesktopModules/Admin/Authentication/Login.ascx) hosting the DNN auth
     # provider control (DesktopModules/AuthenticationServices/DNN/Login.ascx):
@@ -313,7 +313,35 @@ function Login-User($username, $password) {
             $fields['__EVENTARGUMENT'] = ''
             $action = Get-FormAction $g2.Body $(if ($g2.FinalUrl) { $g2.FinalUrl } else { $loginUrl })
             $p = Req 'POST' $action $session $fields $null 'application/x-www-form-urlencoded' 180
-            Log "login POST as $username target=$loginTarget status=$($p.Status) len=$($p.Body.Length) final=$($p.FinalUrl) err=$($p.Error) cookies=$(Cookie-Names $session)"
+            $finalSafe = $p.FinalUrl -replace 'resetToken=[^&]*', 'resetToken=[redacted]'
+            Log "login POST as $username target=$loginTarget status=$($p.Status) len=$($p.Body.Length) final=$finalSafe err=$($p.Error) cookies=$(Cookie-Names $session)"
+            # Forced first-login password change (run 52869360560: host/dnnhost
+            # authenticated but redirected to ctl=PasswordReset&forced=true;
+            # only the host superuser exists after auto-install, no admin user).
+            if ($newPassword -and ($p.FinalUrl -match 'PasswordReset' -or $p.Body -match 'cmdChangePassword')) {
+                Log "  forced password change page - setting new lab password for $username"
+                $rFields = Parse-FormFields $p.Body
+                foreach ($k in @($rFields.Keys)) {
+                    if ($k -match 'txtConfirmPassword$') { $rFields[$k] = $newPassword }
+                    elseif ($k -match 'txtPassword$') { $rFields[$k] = $newPassword }
+                }
+                $rTargets = @(Get-PostBackTargets $p.Body)
+                $changeTarget = $rTargets | Where-Object { $_ -match 'cmdChangePassword' } | Select-Object -First 1
+                if (-not $changeTarget) { $changeTarget = 'dnn$ctr$PasswordReset$cmdChangePassword' }
+                $rFields['__EVENTTARGET'] = $changeTarget
+                $rFields['__EVENTARGUMENT'] = ''
+                $rAction = Get-FormAction $p.Body $(if ($p.FinalUrl) { $p.FinalUrl } else { $loginUrl })
+                $rp = Req 'POST' $rAction $session $rFields $null 'application/x-www-form-urlencoded' 180
+                $rpFinalSafe = $rp.FinalUrl -replace 'resetToken=[^&]*', 'resetToken=[redacted]'
+                Log "  password-change POST target=$changeTarget status=$($rp.Status) len=$($rp.Body.Length) final=$rpFinalSafe cookies=$(Cookie-Names $session)"
+                Set-Content -Path (Join-Path $OutDir "password-change-$username.html") -Value $rp.Body -Encoding utf8
+                $homePage = Req 'GET' "$Base/" $session $null $null $null 120
+                $authed = ($homePage.Body -match '(?i)logout|logoff|PersonaBar') -or ((Cookie-Names $session) -match 'DOTNETNUKE')
+                Log "  post-change verify GET / status=$($homePage.Status) len=$($homePage.Body.Length) authedMarkers=$authed cookies=$(Cookie-Names $session)"
+                if ($authed -and $homePage.Body -notmatch 'txtUsername') { return @{ Session = $session; HomeBody = $homePage.Body } }
+                Log "  not authed after password change - fresh login with new password"
+                return Login-User $username $newPassword $null
+            }
             Set-Content -Path (Join-Path $OutDir "login-post-$username.html") -Value $p.Body -Encoding utf8
             foreach ($needle in @('Login Failed','login failed','Invalid','locked','not authorized','Captcha')) {
                 $snip = Snippet $p.Body $needle 90
@@ -453,8 +481,8 @@ try {
 
     # --- admin login (install-template defaults; lab only, passwords not logged) ---
     $stage = 'admin-login'
-    $admin = Login-User 'host' 'dnnhost'
-    if (-not $admin) { Log 'host login failed - trying portal admin default'; $admin = Login-User 'admin' 'dnnadmin' }
+    $admin = Login-User 'host' 'dnnhost' 'Lab!Host2026x'
+    if (-not $admin) { Log 'host login failed - trying portal admin default'; $admin = Login-User 'admin' 'dnnadmin' 'Lab!Admin2026x' }
     if (-not $admin) { throw 'admin login failed with install-template defaults (host/admin) - check install template credentials' }
     $adminSession = $admin.Session
 
@@ -494,7 +522,7 @@ try {
 
     # --- low-priv login + profile-edit page discovery ---
     $stage = 'lowpriv-login'
-    $low = Login-User $LowUser $LowPass
+    $low = Login-User $LowUser $LowPass 'Lab!User2026y'
     if (-not $low) { throw 'low-priv user login failed' }
     $lowSession = $low.Session
 
