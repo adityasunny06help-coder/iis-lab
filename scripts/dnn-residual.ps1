@@ -315,8 +315,40 @@ try {
             $verdict = 'RESIDUAL-DEAD'
             $reason = 'B2 served but regenerated the machineKey; B did not serve. No working residual route demonstrated on this version.'
         } else {
-            $verdict = 'BLOCKED'
-            $reason = 'Neither B (fresh package + pre-built DB, same port) nor B2 (+ generated state from A) served HTTP 200 home; residual route neither confirmed nor dead. Diagnostics logged above.'
+            Log 'B2 did not serve - trying B3: full deployed file tree copied from A, web.config replaced with shipped package config (only conn-string edited)'
+            try { Stop-Website -Name 'dnnB2'; Stop-WebAppPool -Name 'dnnB2Pool' } catch {}
+            Start-Sleep -Seconds 5
+            $dirB3 = 'C:\inetpub\dnnB3'
+            if (Test-Path $dirB3) { Remove-Item $dirB3 -Recurse -Force -ErrorAction SilentlyContinue }
+            Copy-Item 'C:\inetpub\dnnA' $dirB3 -Recurse -Force
+            $cfgB3 = Join-Path $dirB3 'web.config'
+            # extract shipped web.config from package zip
+            $tmpPkg = 'C:\lab\dnn-pkg-extract'
+            if (Test-Path $tmpPkg) { Remove-Item $tmpPkg -Recurse -Force }
+            Expand-Archive -Path $zipPath -DestinationPath $tmpPkg -Force
+            Copy-Item (Join-Path $tmpPkg 'web.config') $cfgB3 -Force
+            $cfgText3 = Get-Content $cfgB3 -Raw
+            $cfgText3 = [regex]::Replace($cfgText3, '(<add name="SiteSqlServer" connectionString=")[^"]*(")', "`${1}$conn`${2}")
+            $cfgText3 = [regex]::Replace($cfgText3, '(<add key="SiteSqlServer" value=")[^"]*(")', "`${1}$conn`${2}")
+            Set-Content $cfgB3 $cfgText3 -Encoding UTF8
+            $baseB3 = Get-MachineKeyInfo $cfgB3
+            Log "B3 BASELINE shipped key valPrefix=$($baseB3.ValPrefix) valIsKnownPublic=$($baseB3.ValIsKnownPublic)"
+            Start-DnnSite 'dnnB3' 'dnnB3Pool' 8082 $dirB3
+            $servedB3 = Poll-Home 8082 'B3' 12
+            Start-Sleep -Seconds 5
+            $postB3 = Get-MachineKeyInfo $cfgB3
+            Log "B3 POST-REQUEST key valPrefix=$($postB3.ValPrefix) valIsKnownPublic=$($postB3.ValIsKnownPublic) decIsKnownPublic=$($postB3.DecIsKnownPublic) unchangedVsShipped=$($postB3.ValSha -eq $baseB3.ValSha)"
+            Log "B3 served=$servedB3"
+            if ($servedB3 -and $postB3.ValIsKnownPublic -and $postB3.DecIsKnownPublic) {
+                $verdict = 'RESIDUAL-CONFIRMED-FULL-TREE'
+                $reason = 'B (fresh package + pre-built DB) and B2 (+generated state) did not serve (Skin.GetSkin NRE - install-generated files missing), but B3 (full deployed tree + shipped package web.config with only conn-string edited, installer never touched on B3) serves HTTP 200 with the publicly known shipped machineKey live. Restore/migration route that re-deploys package web.config keeps the public key.'
+            } elseif ($servedB3) {
+                $verdict = 'RESIDUAL-DEAD'
+                $reason = 'B3 served but regenerated the machineKey; B/B2 did not serve. No working residual route demonstrated.'
+            } else {
+                $verdict = 'BLOCKED'
+                $reason = 'B, B2 and B3 (full tree + shipped config) all failed to serve HTTP 200 home; residual route neither confirmed nor dead. Diagnostics logged above.'
+            }
         }
     }
 } catch {
