@@ -565,6 +565,19 @@ try {
         }
     }
     $viewPages += @{ Kind = 'edit'; Name = 'admin-edituser'; Url = "$Base/Default.aspx?ctl=Profile&userId=$lowId&pageno=2" }
+    # Module-context EditUser (User Accounts placement): UserModuleBase may
+    # honour userId when mid is present, unlike the host-control ctl=Profile
+    # route which rendered the admin's OWN profile in run 52871597351.
+    foreach ($ua in $uaRows) {
+        $viewPages += @{ Kind = 'edit'; Name = "admin-profile-mid-$($ua['ModuleID'])"; Url = "$Base/Default.aspx?tabid=$($ua['TabID'])&ctl=Profile&mid=$($ua['ModuleID'])&userId=$lowId&pageno=2" }
+    }
+    $viewPages += @{ Kind = 'edit'; Name = 'admin-profile-friendly'; Url = "$Base/Admin/User-Accounts/ctl/Profile/mid/381/userId/$lowId/pageno/2" }
+    # Self-view of the View-mode sink (low-priv session): proves whether
+    # RenderViewMode emits the payload raw at all. Self-XSS only - reported
+    # as latent sink, never as victim confirmation. Other-user ViewProfile
+    # requires an encrypted userticket param (ViewProfile.ascx.cs) for which
+    # no generator exists in the product source.
+    $viewPages += @{ Kind = 'selfview'; Name = 'lowpriv-self-viewprofile'; Url = "$Base/Default.aspx?ctl=ViewProfile" }
     foreach ($vp in $viewPages) { Log "victim page [$($vp.Kind)] $($vp.Name): $($vp.Url)" }
 
     # --- variant loop: low-priv UI save -> DB stored check -> admin view fetch ---
@@ -605,7 +618,8 @@ try {
 
         $pageResults = @()
         foreach ($vp in $viewPages) {
-            $r = Req 'GET' $vp.Url $adminSession $null $null $null 120
+            $sess = if ($vp.Kind -eq 'selfview') { $lowSession } else { $adminSession }
+            $r = Req 'GET' $vp.Url $sess $null $null $null 120
             $exact = $r.Body.Contains($v.Value)
             $markerPresent = $r.Body.Contains($v.Marker)
             $encodedPresent = $r.Body.Contains('&lt;details') -or $r.Body.Contains('&lt;img')
@@ -625,7 +639,10 @@ try {
     $posRawPages = @($pos.Pages | Where-Object { $_.Kind -eq 'view' -and $_.Exact })
     $spaceRaw = @($space.Pages | Where-Object { $_.Kind -eq 'view' -and $_.Exact }).Count -gt 0
     $onerrRaw = @($onerr.Pages | Where-Object { $_.Kind -eq 'view' -and $_.Exact }).Count -gt 0
-    Log "summary: plainMarkerOnViewPage=$plainOnView positiveStoredExact=$($pos.StoredExact) positiveRawViewPages=$(($posRawPages | ForEach-Object { $_.Name }) -join ',') spaceRawOnView=$spaceRaw onerrorRawOnView=$onerrRaw"
+    $posSelfRaw = @($pos.Pages | Where-Object { $_.Kind -eq 'selfview' -and $_.Exact }).Count -gt 0
+    $plainSelfMarker = @($plain.Pages | Where-Object { $_.Kind -eq 'selfview' -and $_.Marker }).Count -gt 0
+    $posEditMarker = @($pos.Pages | Where-Object { $_.Kind -eq 'edit' -and $_.Marker } | ForEach-Object { $_.Name }) -join ','
+    Log "summary: plainMarkerOnViewPage=$plainOnView positiveStoredExact=$($pos.StoredExact) positiveRawViewPages=$(($posRawPages | ForEach-Object { $_.Name }) -join ',') spaceRawOnView=$spaceRaw onerrorRawOnView=$onerrRaw plainSelfViewMarker=$plainSelfMarker positiveSelfViewRaw=$posSelfRaw positiveEditMarkerPages=$posEditMarker"
 
     if ($posRawPages.Count -gt 0) {
         $verdict = 'SINK-CONFIRMED'
@@ -641,7 +658,7 @@ try {
         $reason = "Positive payload stored exact through UI save, but the plain-text marker never appeared on any admin view page, so no profile-view render route was proven reachable - cannot confirm or kill. Registered ViewProfile controls and fetched URLs are logged above; page captures in out\sink-*.html."
     } else {
         $verdict = 'SINK-DEAD'
-        $reason = "Positive payload stored exact through low-priv UI save (save filter survived) and the plain marker renders on an admin view page (render route proven), but the payload never appears unencoded on any admin view page (encoded/KO-escaped only - see contexts and out\sink-positive-*.html). Space raw=$spaceRaw, onerror raw=$onerrRaw. No reachable raw sink on default 10.5.0 routes tested."
+        $reason = "Positive payload stored exact through low-priv UI save (save filter survived) and the plain marker renders on an admin view page (render route proven), but the payload never appears unencoded on any admin view page (social page: JS-escaped KO observable + text: binding; ctl ViewProfile/EditUser render the viewer's own profile; other-user ViewProfile needs encrypted userticket with no in-product generator). Space raw=$spaceRaw, onerror raw=$onerrRaw, selfViewRaw=$posSelfRaw (latent RenderViewMode sink, self only), editMarkerPages=$posEditMarker. No reachable victim raw sink on default 10.5.0 routes tested."
     }
 } catch {
     $verdict = 'BLOCKED'
