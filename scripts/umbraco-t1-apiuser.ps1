@@ -407,10 +407,10 @@ public sealed class T1SeedHandler : INotificationAsyncHandler<UmbracoApplication
     if ($adminId.Email -ne $AdminApiEmail -or $writerId.Email -ne $WriterApiEmail) {
         throw "identity mismatch (admin token email=$($adminId.Email), writer token email=$($writerId.Email)); test invalid"
     }
-    if ($writerId.Sections -contains 'settings') {
+    if (($writerId.Sections -join ',') -match 'Settings') {
         throw "writer identity unexpectedly has settings section (sections=[$($writerId.Sections -join ',')]); seed/group binding wrong, test invalid"
     }
-    if (-not ($adminId.Sections -contains 'settings')) {
+    if (($adminId.Sections -join ',') -notmatch 'Settings') {
         throw "admin identity lacks settings section (sections=[$($adminId.Sections -join ',')]); positive control invalid"
     }
     Log 'identity proof ok: writer=Content-only (no settings), admin has settings'
