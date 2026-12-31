@@ -244,9 +244,24 @@ function Get-FormAction($html, $pageUrl) {
     try { return (New-Object System.Uri((New-Object System.Uri($pageUrl)), $action)).AbsoluteUri } catch { return $pageUrl }
 }
 function Get-PostBackTargets($html) {
+    # ASP.NET LinkButton hrefs render in several shapes:
+    #   javascript:__doPostBack('dnn$ctr$...$cmdLogin','')
+    #   javascript:WebForm_DoPostBackWithOptions(new WebForm_PostBackOptions(&quot;dnn$ctr$...$cmdLogin&quot;, &quot;&quot;, true, ...))
+    # Run 52867438460 failed exactly here: only the first shape was parsed, so
+    # postbackTargets was empty and the login POST carried no __EVENTTARGET -
+    # the server just re-rendered the login page. Parse all shapes.
     $targets = @()
-    foreach ($m in [regex]::Matches($html, "__doPostBack\('([^']+)'")) {
-        if ($targets -notcontains $m.Groups[1].Value) { $targets += $m.Groups[1].Value }
+    $decoded = [System.Net.WebUtility]::HtmlDecode($html)
+    $patterns = @(
+        "__doPostBack\('([^']+)'",
+        '__doPostBack\("([^"]+)"',
+        "WebForm_PostBackOptions\('([^']+)'",
+        'WebForm_PostBackOptions\("([^"]+)"'
+    )
+    foreach ($pat in $patterns) {
+        foreach ($m in [regex]::Matches($decoded, $pat)) {
+            if ($targets -notcontains $m.Groups[1].Value) { $targets += $m.Groups[1].Value }
+        }
     }
     return $targets
 }
@@ -258,34 +273,58 @@ function Cookie-Names($session) {
     } catch { return '(unreadable)' }
 }
 function Login-User($username, $password) {
-    # DNN default authentication: ctl=Login host control, txtUsername/txtPassword,
-    # cmdLogin LinkButton postback (DesktopModules/AuthenticationServices/DNN/Login.ascx).
-    $session = New-Session
+    # DNN default authentication: ctl=Login host control
+    # (DesktopModules/Admin/Authentication/Login.ascx) hosting the DNN auth
+    # provider control (DesktopModules/AuthenticationServices/DNN/Login.ascx):
+    # txtUsername/txtPassword + cmdLogin LinkButton. The LinkButton href is
+    # WebForm_DoPostBackWithOptions(new WebForm_PostBackOptions(&quot;...cmdLogin&quot;,...))
+    # - run 52867438460 parsed only __doPostBack('...') so __EVENTTARGET was
+    # never set and login silently re-rendered. Fixed parser + derived-target
+    # fallback (txtUsername field name with cmdLogin substituted) + captures.
     foreach ($loginUrl in @("$Base/Login", "$Base/Default.aspx?ctl=Login")) {
-        $g = Req 'GET' $loginUrl $session $null $null $null 120
+        # Probe once to learn field names / candidate targets for this URL.
+        $probeSession = New-Session
+        $g = Req 'GET' $loginUrl $probeSession $null $null $null 120
         Log "login GET $loginUrl status=$($g.Status) len=$($g.Body.Length) final=$($g.FinalUrl)"
         if ($g.Body -notmatch 'txtUsername') { Log '  no txtUsername field on this page - trying next login URL'; continue }
-        $fields = Parse-FormFields $g.Body
+        $probeFields = Parse-FormFields $g.Body
         $userField = $null; $passField = $null
-        foreach ($k in @($fields.Keys)) {
+        foreach ($k in @($probeFields.Keys)) {
             if ($k -match 'txtUsername$') { $userField = $k }
             if ($k -match 'txtPassword$') { $passField = $k }
         }
+        Log "  fieldNames=$($probeFields.Keys -join ' | ')"
         if (-not $userField -or -not $passField) { Log "  username/password fields not found (user=$userField pass=$passField)"; continue }
-        $fields[$userField] = $username
-        $fields[$passField] = $password
-        $targets = Get-PostBackTargets $g.Body
-        $loginTarget = $targets | Where-Object { $_ -match 'cmdLogin' } | Select-Object -First 1
-        Log "  fields=$($fields.Count) postbackTargets=$($targets -join ' | ') loginTarget=$loginTarget"
-        if ($loginTarget) { $fields['__EVENTTARGET'] = $loginTarget; $fields['__EVENTARGUMENT'] = '' }
-        $action = Get-FormAction $g.Body $(if ($g.FinalUrl) { $g.FinalUrl } else { $loginUrl })
-        $p = Req 'POST' $action $session $fields $null 'application/x-www-form-urlencoded' 180
-        Log "login POST as $username status=$($p.Status) len=$($p.Body.Length) final=$($p.FinalUrl) err=$($p.Error) cookies=$(Cookie-Names $session)"
-        $homePage = Req 'GET' "$Base/" $session $null $null $null 120
-        $authed = ($homePage.Body -match '(?i)logout|logoff|PersonaBar') -or ((Cookie-Names $session) -match 'DOTNETNUKE')
-        Log "login verify GET / status=$($homePage.Status) len=$($homePage.Body.Length) authedMarkers=$authed cookies=$(Cookie-Names $session)"
-        if ($authed -and $homePage.Body -notmatch 'txtUsername') { return @{ Session = $session; HomeBody = $homePage.Body } }
-        Log "  login as $username did not verify via $loginUrl"
+        $targets = @(Get-PostBackTargets $g.Body)
+        $candidates = @()
+        foreach ($t in $targets) { if ($t -match 'cmdLogin' -and $candidates -notcontains $t) { $candidates += $t } }
+        $derived = $userField -replace 'txtUsername$', 'cmdLogin'
+        if ($candidates -notcontains $derived) { $candidates += $derived }
+        Log "  fields=$($probeFields.Count) postbackTargets=$($targets -join ' | ') loginCandidates=$($candidates -join ' | ')"
+        Set-Content -Path (Join-Path $OutDir "login-get-$username.html") -Value $g.Body -Encoding utf8
+
+        foreach ($loginTarget in $candidates) {
+            $session = New-Session
+            $g2 = Req 'GET' $loginUrl $session $null $null $null 120
+            $fields = Parse-FormFields $g2.Body
+            $fields[$userField] = $username
+            $fields[$passField] = $password
+            $fields['__EVENTTARGET'] = $loginTarget
+            $fields['__EVENTARGUMENT'] = ''
+            $action = Get-FormAction $g2.Body $(if ($g2.FinalUrl) { $g2.FinalUrl } else { $loginUrl })
+            $p = Req 'POST' $action $session $fields $null 'application/x-www-form-urlencoded' 180
+            Log "login POST as $username target=$loginTarget status=$($p.Status) len=$($p.Body.Length) final=$($p.FinalUrl) err=$($p.Error) cookies=$(Cookie-Names $session)"
+            Set-Content -Path (Join-Path $OutDir "login-post-$username.html") -Value $p.Body -Encoding utf8
+            foreach ($needle in @('Login Failed','login failed','Invalid','locked','not authorized','Captcha')) {
+                $snip = Snippet $p.Body $needle 90
+                if ($snip) { Log "  postBody[$needle]: $snip" }
+            }
+            $homePage = Req 'GET' "$Base/" $session $null $null $null 120
+            $authed = ($homePage.Body -match '(?i)logout|logoff|PersonaBar') -or ((Cookie-Names $session) -match 'DOTNETNUKE')
+            Log "login verify GET / status=$($homePage.Status) len=$($homePage.Body.Length) authedMarkers=$authed cookies=$(Cookie-Names $session)"
+            if ($authed -and $homePage.Body -notmatch 'txtUsername') { return @{ Session = $session; HomeBody = $homePage.Body } }
+            Log "  login as $username target=$loginTarget did not verify"
+        }
     }
     return $null
 }
@@ -409,6 +448,9 @@ try {
     }
     if (-not $bioDefId) { throw 'Biography profile property definition not found for portal 0' }
 
+    $dbUsers = Sql-Query 'SELECT UserID, Username, IsSuperUser FROM Users ORDER BY UserID' $null
+    foreach ($r in $dbUsers) { Log "DB user id=$($r['UserID']) username=$($r['Username']) isSuperUser=$($r['IsSuperUser'])" }
+
     # --- admin login (install-template defaults; lab only, passwords not logged) ---
     $stage = 'admin-login'
     $admin = Login-User 'host' 'dnnhost'
@@ -468,6 +510,9 @@ try {
         $fields = Parse-FormFields $g.Body
         $candidate = Find-BioField $fields
         Log "profile-edit GET $u status=$($g.Status) len=$($g.Body.Length) final=$($g.FinalUrl) fields=$($fields.Count) biographyField=$candidate"
+        Log "  editFieldNames=$($fields.Keys -join ' | ')"
+        Log "  editPostbackTargets=$((Get-PostBackTargets $g.Body) -join ' | ')"
+        Set-Content -Path (Join-Path $OutDir 'profile-edit-discovery.html') -Value $g.Body -Encoding utf8
         if ($candidate) { $editUrl = $u; $bioField = $candidate; break }
     }
     if (-not $editUrl) { throw 'profile edit page with a Biography field not found on any ctl=Profile candidate URL' }
@@ -506,7 +551,12 @@ try {
         $probe = Req 'GET' $editUrl $lowSession $null $null $null 120
         $allTargets = Get-PostBackTargets $probe.Body
         $updateTargets = @($allTargets | Where-Object { $_ -match 'cmdUpdate' } | Sort-Object { if ($_ -match 'Profile\$Profile\$cmdUpdate') { 0 } elseif ($_ -match 'Profile') { 1 } else { 2 } })
+        Log "all postback targets: $($allTargets -join ' | ')"
         Log "cmdUpdate postback targets: $($updateTargets -join ' | ')"
+        if ($updateTargets.Count -eq 0) {
+            $updateTargets = @($allTargets | Where-Object { $_ -match '(?i)update|save' })
+            Log "cmdUpdate fallback (update/save targets): $($updateTargets -join ' | ')"
+        }
         if ($updateTargets.Count -eq 0) { $updateTargets = @($null) }
         foreach ($target in $updateTargets) {
             if ($saved) { break }
